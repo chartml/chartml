@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`chartml-core`**, **`@chartml/core`** (CHA-60): MCP data sources and
+  `result` response decoding. `InlineData` gains `mcp` (connection slug),
+  `tool`, `arguments` (JSON object) and `result` (`format`: `records`,
+  `columns_rows` or `csv`; optional dot-separated `path`). `mcp` blocks route
+  to the provider registered as `"mcp"` (ChartML ships none; without one the
+  fetch fails with `FetchError::ProviderNotFound`); `url` blocks with
+  `result` use it and without it keep the existing wrapper-key guessing.
+  Decoding is strict: a mismatch is `FetchError::DecodeFailed` naming what was
+  expected and what was found, with no fallback between formats. The public
+  `chartml_core::decode_result(payload, result)` lets a host decode a payload
+  it fetched itself with the same code. Cache keys also hash `mcp`, `tool`
+  and the canonical JSON of `arguments` and `result`. The source-combination
+  validation rules are enforced at parse time, and named-source maps whose
+  names happen to be `mcp`, `tool`, `arguments` or `result` still parse as
+  named sources. The published JSON schema, specification, quick reference
+  and examples describe the new source and `result` block; the npm
+  TypeScript definitions and JS provider request shape include the new
+  fields. Serialization of `ChartSpec`, `InlineData` and `VisualizeSpec` omits
+  absent optional fields, so parsed specs round-trip and these structs no
+  longer emit schema-rejected nulls. Release note: adding public fields to
+  `InlineData` breaks downstream Rust struct-literal construction; this is
+  released as 6.1.0 under the ticket's explicit additive-for-6.x requirement,
+  an owner-approved exception to `PUBLISHING.md`'s major-version rule for new
+  public fields.
+
 ## [6.0.0] - 2026-11-28
 
 ### Added

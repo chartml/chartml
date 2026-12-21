@@ -513,6 +513,9 @@ impl WasmChartML {
         use chartml_core::spec::InlineData;
         let inline: InlineData = serde_wasm_bindgen::from_value(spec)
             .map_err(|e| JsValue::from_str(&format!("invalid spec: {e}")))?;
+        inline
+            .validate()
+            .map_err(|e| JsValue::from_str(&format!("invalid spec: {e}")))?;
         let key = Resolver::key_for(&inline, namespace.as_deref());
         Ok(u64_to_bigint(key))
     }

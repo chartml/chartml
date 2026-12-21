@@ -12,6 +12,7 @@ use std::collections::HashMap;
 
 use chartml_core::data::{DataTable, Row};
 use chartml_core::resolver::{DataSourceProvider, FetchError, FetchRequest, FetchResult};
+use chartml_core::spec::ResultSpec;
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
@@ -53,6 +54,14 @@ struct SpecDto {
     datasource: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     query: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mcp: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    arguments: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result: Option<ResultSpec>,
     /// Parsed cache TTL as a humantime string (`"5m"`, `"30s"`, ...) when
     /// the spec declared one. Forwarded so JS-side providers can choose to
     /// honor it (e.g. to set HTTP `Cache-Control` headers).
@@ -79,6 +88,10 @@ impl FetchRequestDto {
                 endpoint: req.spec.endpoint.clone(),
                 datasource: req.spec.datasource.clone(),
                 query: req.spec.query.clone(),
+                mcp: req.spec.mcp.as_deref().map(str::to_string),
+                tool: req.spec.tool.as_deref().map(str::to_string),
+                arguments: req.spec.arguments.clone(),
+                result: req.spec.result.clone(),
                 cache_ttl: req.spec.cache.as_ref().and_then(|c| c.ttl.clone()),
                 cache_auto_refresh: req
                     .spec
@@ -123,7 +136,11 @@ impl JsCallbackProvider {
 impl DataSourceProvider for JsCallbackProvider {
     async fn fetch(&self, request: FetchRequest) -> Result<FetchResult, FetchError> {
         let dto = FetchRequestDto::from_request(&request);
-        let request_js = serde_wasm_bindgen::to_value(&dto).map_err(|e| {
+        // JSON-shaped values (`arguments`, `rows`) reach JS as plain objects,
+        // not ES Maps, so a provider can read `request.spec.arguments.team`
+        // and JSON-serialize it directly.
+        let serializer = serde_wasm_bindgen::Serializer::new().serialize_maps_as_objects(true);
+        let request_js = dto.serialize(&serializer).map_err(|e| {
             FetchError::Other(format!(
                 "provider '{kind}': failed to serialize FetchRequest: {e}",
                 kind = self.kind,

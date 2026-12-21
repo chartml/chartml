@@ -295,6 +295,12 @@ data:                         # One data descriptor (object); every key is optio
   url: "https://..."          # For provider: http
   datasource: slug            # A datasource the host resolves
   query: "SELECT ..."         # The query to run against the datasource
+  mcp: connection_slug        # An MCP connection the host resolves
+  tool: tool_name             # Remote MCP tool (required with mcp)
+  arguments: { key: value }   # Optional JSON object passed to the tool (mcp only)
+  result:                     # How to read the response as a table (mcp or url only; required with mcp)
+    format: records | columns_rows | csv
+    path: results             # Optional dot-separated keys (not allowed with csv)
   cache:                      # Optional
     ttl: 6h
     autoRefresh: true
@@ -366,7 +372,7 @@ data:
 
 **Option 5: Named sources (map)**
 
-A map from names you choose to data descriptors. Each entry takes the keys of a data descriptor (`provider`, `rows`, `url`, `endpoint`, `datasource`, `query`, `cache`) and no others. A transform joins the sources. To load data an entry needs `rows`, a `url`, a `datasource` or a `provider` the host registered.
+A map from names you choose to data descriptors. Each entry takes the keys of a data descriptor (`provider`, `rows`, `url`, `endpoint`, `datasource`, `query`, `mcp`, `tool`, `arguments`, `result`, `cache`) and no others. A transform joins the sources. To load data an entry needs `rows`, a `url`, a `datasource`, an `mcp` call, or a `provider` the host registered. A map is a single source only when it carries a key that identifies one (`rows`, `url`, `provider`, `datasource`, `mcp`); otherwise it is a map of named sources, even when its names happen to be `mcp`, `tool`, `arguments` or `result`.
 ```yaml
 data:
   visitors:
@@ -378,6 +384,52 @@ data:
     datasource: billing-postgres
     query: SELECT date, sum(amount) AS revenue FROM charges GROUP BY 1
 ```
+
+**Option 6: MCP tool call (object)**
+
+An `mcp` descriptor names an MCP connection the host resolves and a remote tool to call. ChartML ships no `mcp` provider: the host registers one under `"mcp"` (see `register_provider`), or the chart fails with `ProviderNotFound`. An `mcp` block always routes to that `"mcp"` provider (an explicit `provider` does not override it). The host returns the tool's response payload, and the chart's `result:` block turns it into a table. `tool` and `result` are required with `mcp`; `arguments` is an optional JSON object and is only allowed with `mcp`; `mcp` cannot be combined with `datasource`, `query`, `url` or `rows`.
+
+```yaml
+data:
+  mcp: trakkt
+  tool: list_issues
+  arguments:
+    team_key: KYO
+  result:
+    format: records
+    path: results
+```
+
+```yaml
+data:
+  mcp: clickhouse
+  tool: run_query
+  arguments:
+    query: "SELECT day, count() AS events FROM hits GROUP BY day"
+  result:
+    format: columns_rows
+```
+
+#### The `result` block
+
+A `result:` block says how to read a response payload as a table instead of guessing its shape. It is allowed with `mcp` or `url` only, and is required with `mcp`. `result:` is structural only: casts, renames, filters and aggregation stay in `transform:`.
+
+| `format` | Payload it reads | `path` |
+|---|---|---|
+| `records` | An array of objects | Optional dot-separated keys to the array; without it the payload itself is the array |
+| `columns_rows` | An object with `columns` (an array of names, or of objects with a `name`) and `rows` (an array of arrays) | Optional dot-separated keys to that object |
+| `csv` | Text with a header row | Not allowed |
+
+Decoding is strict: a payload that does not match its declared format fails with `FetchError::DecodeFailed` saying what was expected and what was found, and there is no fallback to another format.
+
+```yaml
+data:
+  url: "https://api.example.com/export"
+  result:
+    format: csv
+```
+
+A host that fetches a payload on its own server uses the same decoder from `chartml-core`: `chartml_core::decode_result(payload, result)` (`payload` is a JSON `serde_json::Value`; for `csv` pass the text as a JSON string).
 
 #### HTTP response decoding
 
@@ -423,8 +475,11 @@ server-side adapter:
    are not objects are also rejected.
 
 The wrapper-key list is fixed (no configuration knob): if your API
-returns a different shape, wrap or transform the response server-side
-or register a custom provider via `register_provider("http", ...)`.
+returns a different shape, state the shape with a `result:` block (shown
+above) or wrap or transform the response server-side or register a custom
+provider via `register_provider("http", ...)`. When a `url` source has a
+`result:` block, the provider uses that block instead of these guesses; without
+`result`, the behavior above is unchanged.
 
 ### Transform Layer (Optional)
 

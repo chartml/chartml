@@ -50,12 +50,18 @@ data:                           # One descriptor; every key is optional
   url: "https://..."            # provider: http
   datasource: slug              # A datasource the host resolves ...
   query: "SELECT ..."           # ... and the query to run on it
+  mcp: connection               # An MCP connection the host resolves
+  tool: tool_name               # Remote tool (required with mcp)
+  arguments: { key: value }     # Optional JSON object (mcp only)
+  result: { format: records, path: results }  # Read response as a table (mcp or url only; required with mcp)
   cache: { ttl: 6h }
 
 data:                           # Named sources: your names, each a descriptor
   visitors: { datasource: web, query: "SELECT ..." }
   revenue:  { datasource: billing, query: "SELECT ..." }
 ```
+
+`result.format` reads a response as a table, strictly and with no fallback: `records` is an array of objects (optional dot-separated `path`), `columns_rows` is an object with `columns` (names or objects with a `name`) and `rows` (an array of arrays, optional `path`), and `csv` is text with a header row (`path` not allowed). `result` is allowed with `mcp` or `url` only and required with `mcp`. A `url:` without `result` keeps the built-in guessing of an array or a `rows` / `data` / `results` wrapper.
 
 A chart's `style` is the name of a Style component (`style: brand`) or an inline object (`style: { height: 320 }`). Line charts can shade a band with a range row that has no `field`: `- { mark: range, upper: upper_bound, lower: lower_bound }`.
 

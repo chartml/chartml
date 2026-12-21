@@ -118,9 +118,7 @@ impl DataTable {
     /// Type inference: Numbers → Float64, Booleans → Boolean, Strings → Utf8.
     pub fn from_rows(rows: &[Row]) -> Result<Self, ChartError> {
         if rows.is_empty() {
-            let schema = Arc::new(Schema::new(Vec::<Field>::new()));
-            let batch = RecordBatch::new_empty(schema);
-            return Ok(Self::from_record_batch(batch));
+            return Self::from_rows_with_columns(&[], rows);
         }
 
         // Collect column names preserving first-appearance order, then sort for determinism
@@ -134,6 +132,22 @@ impl DataTable {
             }
         }
         column_names.sort();
+        Self::from_rows_with_columns(&column_names, rows)
+    }
+
+    /// Convert rows into a DataTable with the given column names in the given
+    /// order, inferring the same types as [`DataTable::from_rows`]. Used by
+    /// the `columns_rows` and `csv` decoders so declared columns keep their
+    /// order and survive an empty result as a zero-row table.
+    pub(crate) fn from_rows_with_columns(
+        column_names: &[String],
+        rows: &[Row],
+    ) -> Result<Self, ChartError> {
+        if column_names.is_empty() {
+            let schema = Arc::new(Schema::new(Vec::<Field>::new()));
+            let batch = RecordBatch::new_empty(schema);
+            return Ok(Self::from_record_batch(batch));
+        }
 
         // Infer types
         let mut col_types: Vec<InferredType> = vec![InferredType::Null; column_names.len()];

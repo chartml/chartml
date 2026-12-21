@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 use super::source::CacheConfig;
 use super::style::{FontsSpec, GridSpec, LegendSpec};
 use super::transform::TransformSpec;
+use crate::error::ChartError;
+use crate::result::ResultSpec;
 
 // --- Top-level ChartSpec ---
 
@@ -11,12 +13,17 @@ use super::transform::TransformSpec;
 #[serde(rename_all = "camelCase")]
 pub struct ChartSpec {
     pub version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     pub data: DataRef,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub transform: Option<TransformSpec>,
     pub visualize: VisualizeSpec,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub layout: Option<LayoutSpec>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub style: Option<StyleRefOrInline>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub params: Option<Vec<super::params::ParamDef>>,
 }
 
@@ -29,42 +36,175 @@ pub struct ChartSpec {
 //     visitors:  { datasource: ..., query: ... }
 //     revenue:   { datasource: ..., query: ... }
 //
-// The NamedMap variant is recognised because its values are themselves maps that
-// (unlike Inline's flat keys) don't contain the reserved data-source keywords
-// directly on `data`. Serde's untagged enum does structural matching, so order
-// here matters: Named first (plain string), Inline next (flat map with the
-// reserved keys), NamedMap last (map-of-maps).
+// The NamedMap variant is tried before Inline so a map of named sources
+// whose names happen to be data-descriptor keys (including `mcp`, `tool`,
+// `arguments` and `result`) stays a NamedMap. A single inline source carries
+// at least one identifying key (`rows`, `url`, `provider`, `datasource`, or
+// `mcp`) with a non-map value, so NamedMap parsing fails and Inline tries it
+// next. Order here matters: Named first (plain string), NamedMap next
+// (map-of-maps), Inline last (flat map with the reserved keys).
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum DataRef {
     Named(String),
-    Inline(InlineData),
     NamedMap(IndexMap<String, InlineData>),
+    Inline(InlineData),
 }
 
 /// Inline / single-source data descriptor. Every field is optional so the struct
 /// matches all of JS chartml's reserved-key shapes: `rows`-based inline data,
-/// `url`-based HTTP, `provider`-based plugin, and `datasource`+`query`-based
-/// slug references.
+/// `url`-based HTTP, `provider`-based plugin, `datasource`+`query`-based slug
+/// references, and `mcp`-based MCP tool calls.
 ///
-/// `deny_unknown_fields` is critical: the untagged `DataRef` enum tries
-/// `Inline` before `NamedMap`, and without the deny-unknown guard a
-/// named-source map like `{ visitors: {...}, revenue: {...} }` would silently
-/// deserialize into `InlineData` with every field set to `None`, masking the
-/// real shape.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+/// `deny_unknown_fields` is critical: without the deny-unknown guard a
+/// named-source map could silently deserialize into `InlineData` with every
+/// field set to `None`, masking the real shape.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct InlineData {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub rows: Option<Vec<serde_json::Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cache: Option<CacheConfig>,
     /// Slug-based datasource reference (resolved at runtime by the host app).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub datasource: Option<String>,
     /// SQL query string for slug-based datasources.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub query: Option<String>,
+    /// MCP connection slug (resolved at runtime by the host app); routes to
+    /// the provider registered as `"mcp"`. Boxed to keep `InlineData`
+    /// compact inside `DataRef` without boxing the existing `Inline` variant.
+    #[serde(default, deserialize_with = "deserialize_present_string", skip_serializing_if = "Option::is_none")]
+    pub mcp: Option<Box<str>>,
+    /// Remote MCP tool name; required with `mcp`.
+    #[serde(default, deserialize_with = "deserialize_present_string", skip_serializing_if = "Option::is_none")]
+    pub tool: Option<Box<str>>,
+    /// JSON object passed as the MCP tool's arguments; only with `mcp`.
+    #[serde(default, deserialize_with = "deserialize_present_value", skip_serializing_if = "Option::is_none")]
+    pub arguments: Option<serde_json::Value>,
+    /// How to read a response payload as a table; allowed with `mcp` or
+    /// `url` only, and required with `mcp`.
+    #[serde(default, deserialize_with = "deserialize_present_result", skip_serializing_if = "Option::is_none")]
+    pub result: Option<ResultSpec>,
+}
+
+/// A missing field is `None`; a present value (including `null`, which then
+/// fails type-checking) is `Some`. This matches the schema's types for the
+/// new fields instead of silently treating explicit `null` as absent.
+fn deserialize_present_string<'de, D>(deserializer: D) -> Result<Option<Box<str>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Box::<str>::deserialize(deserializer).map(Some)
+}
+
+fn deserialize_present_value<'de, D>(
+    deserializer: D,
+) -> Result<Option<serde_json::Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    serde_json::Value::deserialize(deserializer).map(Some)
+}
+
+fn deserialize_present_result<'de, D>(
+    deserializer: D,
+) -> Result<Option<ResultSpec>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    ResultSpec::deserialize(deserializer).map(Some)
+}
+
+impl InlineData {
+    /// Validate the data-descriptor combinations the format requires:
+    ///
+    /// - `tool` is required with `mcp` (and not allowed without it);
+    /// - `arguments` is a JSON object and only allowed with `mcp`;
+    /// - `mcp` cannot be combined with `datasource`, `query`, `url` or `rows`;
+    /// - `result` is allowed with `mcp` or `url` only, and required with `mcp`;
+    /// - `result.path` is not allowed with `result.format: csv`.
+    pub fn validate(&self) -> Result<(), ChartError> {
+        self.validate_message().map_err(ChartError::InvalidSpec)
+    }
+
+    fn validate_message(&self) -> Result<(), String> {
+        if self.arguments.is_some() && self.mcp.is_none() {
+            return Err("`arguments` is only allowed with `mcp`".to_string());
+        }
+        if let Some(arguments) = &self.arguments {
+            if !arguments.is_object() {
+                return Err("`arguments` must be a JSON object".to_string());
+            }
+        }
+        if self.mcp.is_some() {
+            let conflicts: Vec<&str> = [
+                ("datasource", self.datasource.is_some()),
+                ("query", self.query.is_some()),
+                ("url", self.url.is_some()),
+                ("rows", self.rows.is_some()),
+            ]
+            .into_iter()
+            .filter_map(|(name, present)| present.then_some(name))
+            .collect();
+            if !conflicts.is_empty() {
+                let list = conflicts
+                    .iter()
+                    .map(|name| format!("`{name}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Err(format!("`mcp` cannot be combined with {list}"));
+            }
+            if self.tool.is_none() {
+                return Err("`tool` is required with `mcp`".to_string());
+            }
+            if self.result.is_none() {
+                return Err("`result` is required with `mcp`".to_string());
+            }
+        } else {
+            if self.tool.is_some() {
+                return Err("`tool` is only allowed with `mcp`".to_string());
+            }
+            if self.result.is_some() && self.url.is_none() {
+                return Err("`result` is only allowed with `mcp` or `url`".to_string());
+            }
+        }
+        if let Some(result) = &self.result {
+            result
+                .validate()
+                .map_err(|err| match err {
+                    ChartError::InvalidSpec(message) => message,
+                    other => other.to_string(),
+                })?;
+        }
+        Ok(())
+    }
+}
+
+/// Validate every declared data source in a `ChartSpec`'s `data:` block.
+pub fn validate_chart_data(data: &DataRef) -> Result<(), ChartError> {
+    match data {
+        DataRef::Named(_) => Ok(()),
+        DataRef::Inline(inline) => inline
+            .validate_message()
+            .map_err(|message| ChartError::InvalidSpec(format!("data: {message}"))),
+        DataRef::NamedMap(map) => {
+            for (name, inline) in map {
+                inline.validate_message().map_err(|message| {
+                    ChartError::InvalidSpec(format!("data source '{name}': {message}"))
+                })?;
+            }
+            Ok(())
+        }
+    }
 }
 
 // --- StyleRef for chart-level: string or inline style ---
@@ -83,20 +223,34 @@ pub enum StyleRefOrInline {
 pub struct VisualizeSpec {
     #[serde(rename = "type")]
     pub chart_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<ChartMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub orientation: Option<Orientation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub columns: Option<FieldRef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub rows: Option<FieldRef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub marks: Option<MarksSpec>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub axes: Option<AxesSpec>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub annotations: Option<Vec<AnnotationSpec>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub style: Option<ChartStyleSpec>,
     // Metric-specific fields
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub format: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub compare_with: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub invert_trend: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub data_labels: Option<DataLabelsSpec>,
 }
 

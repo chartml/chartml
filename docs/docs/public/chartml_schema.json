@@ -33,6 +33,32 @@
         "autoRefresh": { "type": "boolean", "description": "Refresh the data again when the time to live ends" }
       }
     },
+    "ResultSpec": {
+      "type": "object",
+      "description": "How to read a response payload as a table: `records` (an array of objects), `columns_rows` (an object with `columns` and `rows`) or `csv` (text with a header row). Strict: a mismatch fails; there is no fallback to another format.",
+      "required": ["format"],
+      "additionalProperties": false,
+      "properties": {
+        "format": {
+          "type": "string",
+          "enum": ["records", "columns_rows", "csv"],
+          "description": "Payload shape: an array of objects (`records`), an object with `columns` and `rows` (`columns_rows`), or text with a header row (`csv`)"
+        },
+        "path": {
+          "type": "string",
+          "description": "Dot-separated object keys to the payload to read. Optional for `records` and `columns_rows`; not allowed with `csv`"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "format": { "const": "csv" } },
+            "required": ["format"]
+          },
+          "then": { "not": { "required": ["path"] } }
+        }
+      ]
+    },
     "Params": {
       "type": "object",
       "required": ["type", "version", "params"],
@@ -307,30 +333,67 @@
       }
     },
     "Data": {
-      "description": "Data for the chart: the name of a registered Source, one data descriptor, or a map of source names to descriptors",
+      "description": "Data for the chart: the name of a registered Source, one data descriptor (inline rows, HTTP url, datasource/query, or an MCP tool call), or a map of source names to descriptors",
       "anyOf": [
         { "type": "string", "description": "Reference to a named Source by name" },
         { "$ref": "#/definitions/DataDescriptor" },
         {
           "type": "object",
-          "description": "Named sources: a map of names you choose to data descriptors. Sources are joined by a transform.",
+          "description": "Named sources: a map of names you choose to data descriptors (even if a name is `mcp`, `tool`, `arguments` or `result`). Sources are joined by a transform.",
           "additionalProperties": { "$ref": "#/definitions/DataDescriptor" }
         }
       ]
     },
     "DataDescriptor": {
       "type": "object",
-      "description": "Where one source's data comes from: inline rows, a url, an endpoint, or a datasource with a query. Every key is optional and the provider may be omitted, but to load data a descriptor needs `rows`, a `url`, a `datasource`, or a `provider` the host registered.",
+      "description": "Where one source's data comes from: inline rows, a url, an endpoint, a datasource with a query, or an MCP tool call. Every key is optional and the provider may be omitted, but to load data a descriptor needs `rows`, a `url`, a `datasource`, `mcp`, or a `provider` the host registered. `mcp` requires `tool` and `result` and cannot be combined with `datasource`, `query`, `url` or `rows`; `arguments` is only allowed with `mcp`; `result` is allowed with `mcp` or `url` only.",
       "additionalProperties": false,
       "properties": {
-        "provider": { "type": "string", "description": "Data provider: inline, http, datasource, or a provider the host registers" },
+        "provider": { "type": "string", "description": "Data provider: inline, http, datasource, mcp, or a provider the host registers" },
         "rows": { "type": "array", "items": { "type": "object" }, "description": "Inline data rows, each an object" },
         "url": { "type": "string", "description": "Request URL (provider: http)" },
         "endpoint": { "type": "string", "description": "API endpoint URL, for a host-registered provider that reads it" },
         "datasource": { "type": "string", "description": "Name of a datasource the host resolves" },
         "query": { "type": "string", "description": "Query to run against the datasource" },
+        "mcp": { "type": "string", "description": "MCP connection slug the host resolves; routes to the provider registered as \"mcp\"" },
+        "tool": { "type": "string", "description": "Remote MCP tool name; required with `mcp`" },
+        "arguments": { "type": "object", "description": "JSON object passed as the MCP tool's arguments; only with `mcp`" },
+        "result": { "$ref": "#/definitions/ResultSpec" },
         "cache": { "$ref": "#/definitions/Cache" }
-      }
+      },
+      "allOf": [
+        {
+          "if": { "required": ["mcp"] },
+          "then": {
+            "required": ["tool", "result"],
+            "not": {
+              "anyOf": [
+                { "required": ["datasource"] },
+                { "required": ["query"] },
+                { "required": ["url"] },
+                { "required": ["rows"] }
+              ]
+            }
+          },
+          "else": {
+            "not": {
+              "anyOf": [
+                { "required": ["tool"] },
+                { "required": ["arguments"] }
+              ]
+            }
+          }
+        },
+        {
+          "if": { "required": ["result"] },
+          "then": {
+            "anyOf": [
+              { "required": ["mcp"] },
+              { "required": ["url"] }
+            ]
+          }
+        }
+      ]
     },
     "Transform": {
       "type": "object",

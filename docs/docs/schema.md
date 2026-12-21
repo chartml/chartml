@@ -4,7 +4,7 @@ The ChartML JSON Schema provides type-safe validation for your chart specificati
 
 ## Download
 
-- **[Download chartml_schema.json](/chartml_schema.json)** (31KB)
+- **[Download chartml_schema.json](/chartml_schema.json)** (37KB)
 - **Version:** 1.0.0
 - **Format:** JSON Schema Draft 7
 

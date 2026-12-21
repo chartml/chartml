@@ -116,6 +116,63 @@ visualize:
     expect(events.hits[0].tier).toBe('memory');
   });
 
+  it('test_mcp_provider_receives_mcp_source_fields', async () => {
+    const calls = [];
+    const chart = makeChart();
+    chart.registerProvider('mcp', async (request) => {
+      calls.push(request.spec);
+      return {
+        data: [
+          { month: 'Jan', revenue: 10 },
+          { month: 'Feb', revenue: 20 },
+        ],
+      };
+    });
+
+    const yaml = `
+type: chart
+version: 1
+data:
+  mcp: trakkt
+  tool: list_issues
+  arguments: { team_key: KYO }
+  result: { format: records, path: results }
+visualize:
+  type: bar
+  columns: month
+  rows: revenue
+`;
+
+    const svg = await chart.renderToSvgAsync(yaml, {});
+    expect(svg).toContain('<svg');
+    expect(calls).toHaveLength(1);
+    expect(calls[0].mcp).toBe('trakkt');
+    expect(calls[0].tool).toBe('list_issues');
+    expect(calls[0].arguments).toEqual({ team_key: 'KYO' });
+    expect(calls[0].result).toEqual({ format: 'records', path: 'results' });
+  });
+
+  it('resolverKeyFor covers mcp arguments and result', () => {
+    const chart = makeChart();
+    const base = {
+      mcp: 'trakkt',
+      tool: 'list_issues',
+      arguments: { team_key: 'KYO', limit: 10 },
+      result: { format: 'records', path: 'results' },
+    };
+    const reordered = {
+      ...base,
+      arguments: { limit: 10, team_key: 'KYO' },
+    };
+    expect(chart.resolverKeyFor(base)).toBe(chart.resolverKeyFor(reordered));
+    expect(chart.resolverKeyFor(base)).not.toBe(
+      chart.resolverKeyFor({ ...base, arguments: { team_key: 'KYO', limit: 11 } })
+    );
+    expect(chart.resolverKeyFor(base)).not.toBe(
+      chart.resolverKeyFor({ ...base, result: { format: 'records', path: 'items' } })
+    );
+  });
+
   it('shutdown is awaitable and idempotent', async () => {
     const chart = makeChart();
     chart.registerProvider('datasource', async () => ({ data: [{ a: 1 }] }));
