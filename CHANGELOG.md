@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [6.1.0] - 2026-12-22
+
 ### Added
 
 - **`chartml-core`**, **`@chartml/core`** (CHA-60): MCP data sources and
@@ -28,11 +30,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   TypeScript definitions and JS provider request shape include the new
   fields. Serialization of `ChartSpec`, `InlineData` and `VisualizeSpec` omits
   absent optional fields, so parsed specs round-trip and these structs no
-  longer emit schema-rejected nulls. Release note: adding public fields to
-  `InlineData` breaks downstream Rust struct-literal construction; this is
-  released as 6.1.0 under the ticket's explicit additive-for-6.x requirement,
-  an owner-approved exception to `PUBLISHING.md`'s major-version rule for new
-  public fields.
+  longer emit schema-rejected nulls. New public fields on `InlineData` break
+  Rust struct-literal construction; 6.1.0 ships this as a minor release, and
+  callers should add `..Default::default()` to struct literals.
 
 ## [6.0.0] - 2026-11-28
 
