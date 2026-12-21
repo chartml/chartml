@@ -542,6 +542,7 @@ fn datasource_inline(slug: &str, query: &str) -> InlineData {
         cache: None,
         datasource: Some(slug.to_string()),
         query: Some(query.to_string()),
+        ..Default::default()
     }
 }
 

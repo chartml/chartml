@@ -9,10 +9,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::ChartError;
 
+pub use crate::result::{decode_result, ResultFormat, ResultSpec};
+
 pub use chart::{
-    AnnotationSpec, AutoWidth, AxesSpec, AxisSpec, ChartMode, ChartSpec, ChartStyleSpec,
-    ColumnAlign, ColumnWidth, DataLabelsSpec, DataRef, FieldRef, FieldRefItem, FieldSpec,
-    InlineData, LayoutSpec, MarkEncoding, MarkEncodingSpec, MarksSpec, Orientation,
+    validate_chart_data, AnnotationSpec, AutoWidth, AxesSpec, AxisSpec, ChartMode, ChartSpec,
+    ChartStyleSpec, ColumnAlign, ColumnWidth, DataLabelsSpec, DataRef, FieldRef, FieldRefItem,
+    FieldSpec, InlineData, LayoutSpec, MarkEncoding, MarkEncodingSpec, MarksSpec, Orientation,
     StyleRefOrInline, VisualizeSpec,
 };
 pub use config::{ConfigSpec, StyleRef};
@@ -54,6 +56,15 @@ pub enum Component {
 /// For multi-document YAML, each document is parsed as a separate `Component`
 /// and returned as `ChartMLSpec::Array`.
 pub fn parse(input: &str) -> Result<ChartMLSpec, ChartError> {
+    let parsed = parse_unvalidated(input)?;
+    validate_parsed(&parsed)?;
+    Ok(parsed)
+}
+
+/// Parse without running data-source validation. Used for the provisional
+/// pass before document-level parameter defaults are substituted, so a
+/// `$params.args` reference can become a JSON object before validation runs.
+pub(crate) fn parse_unvalidated(input: &str) -> Result<ChartMLSpec, ChartError> {
     // Check if the input contains multiple YAML documents by looking for
     // document separators. We split on "---" that appears at the start of a line.
     let documents: Vec<&str> = split_yaml_documents(input);
@@ -98,6 +109,19 @@ pub fn parse(input: &str) -> Result<ChartMLSpec, ChartError> {
         }
         Ok(ChartMLSpec::Array(components))
     }
+}
+
+pub(crate) fn validate_parsed(parsed: &ChartMLSpec) -> Result<(), ChartError> {
+    let components: &[Component] = match parsed {
+        ChartMLSpec::Single(component) => std::slice::from_ref(component.as_ref()),
+        ChartMLSpec::Array(components) => components.as_slice(),
+    };
+    for component in components {
+        if let Component::Chart(chart) = component {
+            validate_chart_data(&chart.data)?;
+        }
+    }
+    Ok(())
 }
 
 /// Split a YAML string into individual documents by `---` separators.

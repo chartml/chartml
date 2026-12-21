@@ -719,39 +719,47 @@ impl Resolver {
     /// invalidate-on-change) can compute the exact key the resolver caches
     /// under without re-implementing the hash.
     ///
-    /// Hashes `(namespace, datasource, query, url, provider, rows_hash)` in
-    /// that order. `None` fields contribute a sentinel byte (`0xFE`, an
-    /// invalid UTF-8 start byte) so they cannot collide with a real string
-    /// value of `"None"`. Field separator is `0xFF` (also invalid UTF-8) so
-    /// adjacent fields can't bleed into each other ("a|b" vs "ab|").
+    /// Hashes `(namespace, datasource, query, url, provider, mcp, tool)`
+    /// strings, `rows` as canonical JSON, and `arguments` and `result` as
+    /// canonical JSON (object keys sorted recursively), in that order. `None`
+    /// fields contribute a sentinel byte (`0xFE`, an invalid UTF-8 start byte)
+    /// so they cannot collide with a real string value of `"None"`. Field
+    /// separator is `0xFF` (also invalid UTF-8) so adjacent fields can't
+    /// bleed into each other ("a|b" vs "ab|").
     pub fn key_for(spec: &InlineData, namespace: Option<&str>) -> u64 {
         let mut hasher = Xxh3::new();
 
-        let fields: [Option<&str>; 5] = [
+        let fields: [Option<&str>; 7] = [
             namespace,
             spec.datasource.as_deref(),
             spec.query.as_deref(),
             spec.url.as_deref(),
             spec.provider.as_deref(),
+            spec.mcp.as_deref(),
+            spec.tool.as_deref(),
         ];
         for field in fields {
-            match field {
-                Some(s) => hasher.update(s.as_bytes()),
-                None => hasher.update(&[HASH_NONE_SENTINEL]),
-            }
-            hasher.update(&[HASH_FIELD_SEP]);
+            hash_string_field(&mut hasher, field);
         }
 
         // Inline `rows` is hashed via its canonical JSON serialization so
         // two specs with the same row data hash identically regardless of
         // hashmap iteration order. `None` rows contribute the sentinel.
         match spec.rows.as_ref() {
-            Some(rows) => match serde_json::to_vec(rows) {
+            Some(rows) => match canonical_json_bytes(rows) {
                 Ok(bytes) => hasher.update(&bytes),
                 Err(_) => hasher.update(&[HASH_NONE_SENTINEL]),
             },
             None => hasher.update(&[HASH_NONE_SENTINEL]),
         }
+        hasher.update(&[HASH_FIELD_SEP]);
+
+        // MCP tool arguments and the result block are part of the cache
+        // identity: two calls with different arguments or response shapes
+        // must not share a cached table. Canonical JSON makes key order in
+        // `arguments` irrelevant.
+        hash_json_field(&mut hasher, spec.arguments.as_ref());
+        hash_json_field(&mut hasher, spec.result.as_ref());
 
         hasher.digest()
     }
@@ -1203,15 +1211,84 @@ fn build_tags(slug: Option<&str>, namespace: Option<&str>) -> Vec<String> {
     tags
 }
 
-/// Apply the design-doc dispatch routing. Precedence: explicit `provider`
-/// key wins over inferred shape (rows → inline, url → http, datasource →
-/// datasource). Returns the `Arc` so the caller can `await` the trait
-/// method without holding any lock.
+/// Hash one optional string field with the sentinel/separator framing used
+/// by [`Resolver::key_for`].
+fn hash_string_field(hasher: &mut Xxh3, field: Option<&str>) {
+    match field {
+        Some(s) => hasher.update(s.as_bytes()),
+        None => hasher.update(&[HASH_NONE_SENTINEL]),
+    }
+    hasher.update(&[HASH_FIELD_SEP]);
+}
+
+/// Hash one optional JSON-valued field (canonical JSON with sentinel/sep).
+fn hash_json_field<T: serde::Serialize>(hasher: &mut Xxh3, field: Option<&T>) {
+    match field {
+        Some(value) => match canonical_json_bytes(value) {
+            Ok(bytes) => hasher.update(&bytes),
+            Err(_) => hasher.update(&[HASH_NONE_SENTINEL]),
+        },
+        None => hasher.update(&[HASH_NONE_SENTINEL]),
+    }
+    hasher.update(&[HASH_FIELD_SEP]);
+}
+
+/// Serialize a value as canonical JSON: object keys sorted recursively so
+/// equal values in a different key order produce identical bytes.
+fn canonical_json_bytes<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, serde_json::Error> {
+    let value = serde_json::to_value(value)?;
+    let mut out = Vec::new();
+    write_canonical_json(&value, &mut out)?;
+    Ok(out)
+}
+
+fn write_canonical_json(
+    value: &serde_json::Value,
+    out: &mut Vec<u8>,
+) -> Result<(), serde_json::Error> {
+    match value {
+        serde_json::Value::Object(map) => {
+            out.push(b'{');
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            for (index, key) in keys.into_iter().enumerate() {
+                if index > 0 {
+                    out.push(b',');
+                }
+                serde_json::to_writer(&mut *out, key)?;
+                out.push(b':');
+                write_canonical_json(&map[key], out)?;
+            }
+            out.push(b'}');
+        }
+        serde_json::Value::Array(items) => {
+            out.push(b'[');
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push(b',');
+                }
+                write_canonical_json(item, out)?;
+            }
+            out.push(b']');
+        }
+        other => serde_json::to_writer(out, other)?,
+    }
+    Ok(())
+}
+
+/// Apply the design-doc dispatch routing. A block with `mcp` always routes to
+/// the provider registered as `"mcp"` (an explicit `provider` does not
+/// override `mcp`). Otherwise an explicit `provider` key wins over the
+/// inferred shape (rows → inline, url → http, datasource → datasource).
+/// Returns the `Arc` so the caller can `await` the trait method without
+/// holding any lock.
 fn dispatch_provider(
     providers: &HashMap<String, Arc<dyn DataSourceProvider>>,
     spec: &InlineData,
 ) -> Result<Arc<dyn DataSourceProvider>, FetchError> {
-    let kind = if let Some(kind) = spec.provider.as_deref() {
+    let kind = if spec.mcp.is_some() {
+        "mcp"
+    } else if let Some(kind) = spec.provider.as_deref() {
         kind
     } else if spec.rows.is_some() {
         "inline"
@@ -1221,7 +1298,7 @@ fn dispatch_provider(
         "datasource"
     } else {
         return Err(FetchError::Other(
-            "no dispatch match for spec — needs one of `provider`, `rows`, `url`, or `datasource`"
+            "no dispatch match for spec — needs one of `provider`, `mcp`, `rows`, `url`, or `datasource`"
                 .to_string(),
         ));
     };
@@ -1238,6 +1315,7 @@ fn dispatch_provider(
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    use serde_json::json;
 
     fn empty_inline() -> InlineData {
         InlineData {
@@ -1248,6 +1326,7 @@ mod tests {
             cache: None,
             datasource: None,
             query: None,
+            ..Default::default()
         }
     }
 
@@ -1311,6 +1390,120 @@ mod tests {
             Resolver::key_for(&merged, None),
             Resolver::key_for(&split, None),
         );
+    }
+
+    #[test]
+    fn key_for_arguments_and_result_change_key() {
+        let base = InlineData {
+            mcp: Some("trakkt".into()),
+            tool: Some("list_issues".into()),
+            arguments: Some(json!({"team_key": "KYO", "limit": 10})),
+            result: Some(crate::result::ResultSpec {
+                format: crate::result::ResultFormat::Records,
+                path: Some("results".into()),
+            }),
+            ..empty_inline()
+        };
+        let reordered = InlineData {
+            arguments: Some(json!({"limit": 10, "team_key": "KYO"})),
+            ..base.clone()
+        };
+        assert_eq!(
+            Resolver::key_for(&base, None),
+            Resolver::key_for(&reordered, None),
+            "arguments key order must not affect the cache key"
+        );
+
+        let other_arguments = InlineData {
+            arguments: Some(json!({"team_key": "KYO", "limit": 11})),
+            ..base.clone()
+        };
+        assert_ne!(
+            Resolver::key_for(&base, None),
+            Resolver::key_for(&other_arguments, None),
+            "different arguments need different keys"
+        );
+
+        let other_result = InlineData {
+            result: Some(crate::result::ResultSpec {
+                format: crate::result::ResultFormat::Records,
+                path: Some("items".into()),
+            }),
+            ..base.clone()
+        };
+        assert_ne!(
+            Resolver::key_for(&base, None),
+            Resolver::key_for(&other_result, None),
+            "different result blocks need different keys"
+        );
+
+        let other_mcp = InlineData {
+            mcp: Some("other".into()),
+            ..base.clone()
+        };
+        assert_ne!(
+            Resolver::key_for(&base, None),
+            Resolver::key_for(&other_mcp, None),
+            "different mcp connections need different keys"
+        );
+
+        let other_tool = InlineData {
+            tool: Some("other_tool".into()),
+            ..base.clone()
+        };
+        assert_ne!(
+            Resolver::key_for(&base, None),
+            Resolver::key_for(&other_tool, None),
+            "different mcp tools need different keys"
+        );
+    }
+
+    #[test]
+    fn dispatch_provider_mcp_routes_to_mcp_or_reports_not_found() {
+        let spec = InlineData {
+            mcp: Some("trakkt".into()),
+            tool: Some("list_issues".into()),
+            result: Some(crate::result::ResultSpec {
+                format: crate::result::ResultFormat::Records,
+                path: None,
+            }),
+            ..empty_inline()
+        };
+        let providers: HashMap<String, Arc<dyn DataSourceProvider>> = [(
+            "mcp".to_string(),
+            Arc::new(InlineProvider::new()) as Arc<dyn DataSourceProvider>,
+        )]
+        .into_iter()
+        .collect();
+        assert!(dispatch_provider(&providers, &spec).is_ok());
+
+        let err = dispatch_provider(&HashMap::new(), &spec)
+            .err()
+            .expect("missing mcp provider must error");
+        assert!(matches!(err, FetchError::ProviderNotFound { ref kind } if kind == "mcp"));
+    }
+
+    #[test]
+    fn dispatch_provider_mcp_wins_over_explicit_provider() {
+        let spec = InlineData {
+            provider: Some("custom".into()),
+            mcp: Some("trakkt".into()),
+            tool: Some("list_issues".into()),
+            result: Some(crate::result::ResultSpec {
+                format: crate::result::ResultFormat::Records,
+                path: None,
+            }),
+            ..empty_inline()
+        };
+        // Only "mcp" is registered: reaching Ok proves the mcp identifier
+        // routed to it instead of the explicit "custom" provider.
+        let providers: HashMap<String, Arc<dyn DataSourceProvider>> = [(
+            "mcp".to_string(),
+            Arc::new(InlineProvider::new()) as Arc<dyn DataSourceProvider>,
+        )]
+        .into_iter()
+        .collect();
+        assert!(dispatch_provider(&providers, &spec).is_ok());
     }
 
     #[test]

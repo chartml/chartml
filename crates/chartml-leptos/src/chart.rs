@@ -1592,6 +1592,7 @@ mod auto_refresh_tests {
             cache: None,
             datasource: None,
             query: None,
+            ..Default::default()
         }
     }
 

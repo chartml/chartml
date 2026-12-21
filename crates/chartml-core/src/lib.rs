@@ -19,8 +19,10 @@ pub mod title;
 pub mod table_pager;
 pub mod pipeline;
 pub mod resolver;
+pub mod result;
 
 pub use error::ChartError;
+pub use result::{decode_result, ResultFormat, ResultSpec};
 pub use spec::{parse, ChartMLSpec, Component};
 pub use element::ChartElement;
 pub use plugin::{ChartConfig, ChartRenderer, DataSource, TransformMiddleware, DatasourceResolver};
@@ -574,6 +576,7 @@ impl ChartML {
         table_page: Option<usize>,
     ) -> Result<ChartElement, ChartError> {
         // Fail before any fetch or transform runs for a spec that can never render.
+        spec::validate_chart_data(&chart_spec.data)?;
         paint::validate_chart_spec(chart_spec)?;
 
         // Resolve every declared source into an ordered map. Inline / Named /
@@ -1267,8 +1270,9 @@ impl ChartML {
             }
         };
 
-        let parsed = spec::parse(&resolve(&params::ParamValues::new()))?;
+        let parsed = spec::parse_unvalidated(&resolve(&params::ParamValues::new()))?;
         let ChartMLSpec::Array(ref components) = parsed else {
+            spec::validate_parsed(&parsed)?;
             return Ok(parsed);
         };
         let document_params: Vec<&spec::ParamsSpec> = components
@@ -1279,6 +1283,7 @@ impl ChartML {
             })
             .collect();
         if document_params.is_empty() {
+            spec::validate_parsed(&parsed)?;
             return Ok(parsed);
         }
         spec::parse(&resolve(&params::collect_param_defaults(&document_params)))
@@ -1582,6 +1587,7 @@ fn build_fetch_request_static(
     spec: &InlineData,
     namespace: Option<&str>,
 ) -> Result<resolver::FetchRequest, ChartError> {
+    spec.validate()?;
     Ok(resolver::FetchRequest {
         source_name,
         spec: spec.clone(),

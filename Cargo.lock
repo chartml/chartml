@@ -621,6 +621,7 @@ dependencies = [
  "async-trait",
  "chartml-datafusion",
  "chrono",
+ "csv",
  "futures",
  "humantime",
  "idb",
@@ -740,6 +741,7 @@ dependencies = [
 name = "chartml-test-runner"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "chartml-chart-cartesian",
  "chartml-chart-metric",
  "chartml-chart-pie",

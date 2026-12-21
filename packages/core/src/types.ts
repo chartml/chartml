@@ -46,8 +46,10 @@ export interface FetchRequest {
 }
 
 /**
- * Resolved inline-data spec shape. Always one of `rows` (literal data),
- * `url`/`endpoint` (HTTP), or `datasource`+`query` (provider lookup).
+ * Resolved inline-data spec shape. One of `rows` (literal data),
+ * `url`/`endpoint` (HTTP), `datasource`+`query` (provider lookup), or
+ * `mcp`+`tool`+`result` (an MCP tool call routed to the `"mcp"` provider);
+ * `provider` overrides the dispatch key for non-`mcp` shapes.
  */
 export interface InlineDataSpec {
   /** Provider dispatch key override (`"inline"`, `"http"`, custom). */
@@ -62,10 +64,32 @@ export interface InlineDataSpec {
   datasource?: string;
   /** SQL/DSL query — paired with `datasource`. */
   query?: string;
+  /** MCP connection slug — set when the YAML used `data: { mcp: "..." }`. */
+  mcp?: string;
+  /** Remote MCP tool name; required with `mcp`. */
+  tool?: string;
+  /** JSON object passed as the MCP tool's arguments; only with `mcp`. */
+  arguments?: Record<string, unknown>;
+  /** How to read a response payload as a table (`mcp` or `url` only). */
+  result?: ResultSpec;
   /** Cache TTL hint as a humantime string (`"5m"`, `"30s"`, ...). */
   cacheTtl?: string;
   /** Component-layer `auto_refresh` hint. */
   cacheAutoRefresh?: boolean;
+}
+
+/** Formats a `result` block can read a payload as a table. */
+export type ResultFormat = 'records' | 'columns_rows' | 'csv';
+
+/**
+ * How a response payload reads as a table. `records` is an array of objects,
+ * `columns_rows` an object with `columns` and `rows`, and `csv` text with a
+ * header row. `path` is a dot-separated key path to the array/object and is
+ * not allowed with `csv`.
+ */
+export interface ResultSpec {
+  format: ResultFormat;
+  path?: string;
 }
 
 /**

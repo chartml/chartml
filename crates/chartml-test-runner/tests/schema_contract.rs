@@ -417,6 +417,183 @@ fn every_chart_spec_in_the_repository_validates() {
     assert!(failures.is_empty(), "{} specs fail the schema:\n{}", failures.len(), failures.join("\n"));
 }
 
+/// CHA-60: an `mcp` descriptor with each result format, and a `url` with a
+/// result block, is valid against the schema and accepted by the parser.
+#[test]
+fn mcp_source_and_result_formats_validate() {
+    let cases = [
+        (
+            "mcp records",
+            "data:\n  mcp: trakkt\n  tool: list_issues\n  arguments: { team_key: KYO }\n  result: { format: records, path: results }\n",
+        ),
+        (
+            "mcp columns_rows",
+            "data:\n  mcp: clickhouse\n  tool: run_query\n  result: { format: columns_rows }\n",
+        ),
+        (
+            "mcp csv",
+            "data:\n  mcp: ci\n  tool: report\n  result: { format: csv }\n",
+        ),
+        (
+            "url records with path",
+            "data:\n  url: https://api.example.com/export\n  result: { format: records, path: data.items }\n",
+        ),
+        (
+            "url columns_rows",
+            "data:\n  url: https://api.example.com/columns\n  result: { format: columns_rows, path: payload }\n",
+        ),
+        (
+            "url csv",
+            "data:\n  url: https://api.example.com/export.csv\n  result: { format: csv }\n",
+        ),
+    ];
+    for (name, data) in cases {
+        let yaml = chart(&format!("{data}{BAR}"));
+        let parsed = single_chart(assert_valid(name, &yaml));
+        assert!(matches!(parsed.data, DataRef::Inline(ref d) if d.result.is_some()), "{name}");
+    }
+}
+
+/// CHA-60: every validation rule in the ticket is enforced by both the
+/// published schema and the parser.
+#[test]
+fn mcp_and_result_validation_rules_match_the_schema() {
+    let cases = [
+        (
+            "mcp without tool",
+            "data:\n  mcp: trakkt\n  result: { format: records }\n",
+        ),
+        (
+            "tool without mcp",
+            "data:\n  url: https://api.example.com/x\n  tool: list_issues\n",
+        ),
+        (
+            "arguments without mcp",
+            "data:\n  url: https://api.example.com/x\n  arguments: { team_key: KYO }\n",
+        ),
+        (
+            "arguments not an object",
+            "data:\n  mcp: trakkt\n  tool: list_issues\n  arguments: [1, 2]\n  result: { format: records }\n",
+        ),
+        (
+            "mcp with datasource",
+            "data:\n  mcp: trakkt\n  tool: list_issues\n  result: { format: records }\n  datasource: warehouse\n  query: SELECT 1\n",
+        ),
+        (
+            "mcp with query",
+            "data:\n  mcp: trakkt\n  tool: list_issues\n  result: { format: records }\n  query: SELECT 1\n",
+        ),
+        (
+            "mcp with url",
+            "data:\n  mcp: trakkt\n  tool: list_issues\n  result: { format: records }\n  url: https://api.example.com/x\n",
+        ),
+        (
+            "mcp with rows",
+            "data:\n  mcp: trakkt\n  tool: list_issues\n  result: { format: records }\n  rows: [{ x: A, y: 1 }]\n",
+        ),
+        (
+            "result with rows only",
+            "data:\n  rows: [{ x: A, y: 1 }]\n  result: { format: records }\n",
+        ),
+        (
+            "result with datasource only",
+            "data:\n  datasource: warehouse\n  query: SELECT 1\n  result: { format: columns_rows }\n",
+        ),
+        (
+            "mcp without result",
+            "data:\n  mcp: trakkt\n  tool: list_issues\n",
+        ),
+        (
+            "csv with path",
+            "data:\n  url: https://api.example.com/export.csv\n  result: { format: csv, path: results }\n",
+        ),
+        (
+            "result unknown format",
+            "data:\n  mcp: trakkt\n  tool: list_issues\n  result: { format: json }\n",
+        ),
+        (
+            "result missing format",
+            "data:\n  mcp: trakkt\n  tool: list_issues\n  result: { path: results }\n",
+        ),
+        (
+            "result unknown field",
+            "data:\n  url: https://api.example.com/x\n  result: { format: records, extra: 1 }\n",
+        ),
+        (
+            "arguments null",
+            "data:\n  mcp: trakkt\n  tool: list_issues\n  arguments: null\n  result: { format: records }\n",
+        ),
+        (
+            "result null",
+            "data:\n  url: https://api.example.com/x\n  result: null\n",
+        ),
+        (
+            "mcp null",
+            "data:\n  mcp: null\n  tool: list_issues\n  result: { format: records }\n",
+        ),
+        (
+            "tool null",
+            "data:\n  mcp: trakkt\n  tool: null\n  result: { format: records }\n",
+        ),
+        (
+            "result path null",
+            "data:\n  url: https://api.example.com/x\n  result: { format: records, path: null }\n",
+        ),
+    ];
+    for (name, data) in cases {
+        assert_rejected(name, &chart(&format!("{data}{BAR}")));
+    }
+}
+
+/// CHA-60: a map of named sources whose names are descriptor keys stays a
+/// named-source map in both the schema and the parser.
+#[test]
+fn named_sources_named_after_descriptor_keys_validate() {
+    let yaml = chart(&format!(
+        "data:\n  mcp: {{ rows: [{{ k: a, v: 1 }}] }}\n  tool: {{ rows: [{{ k: b, v: 2 }}] }}\n  arguments: {{ rows: [{{ k: c, v: 3 }}] }}\n  result: {{ rows: [{{ k: d, v: 4 }}] }}\n{BAR}"
+    ));
+    let parsed = single_chart(assert_valid("named sources with descriptor-key names", &yaml));
+    assert!(matches!(parsed.data, DataRef::NamedMap(ref map) if map.len() == 4));
+}
+
+/// CHA-60: the new MCP/result examples in examples.md validate against the
+/// published schema and parse as chart specs.
+#[test]
+fn examples_md_mcp_and_result_examples_validate() {
+    let md = fs::read_to_string(workspace_root().join("docs/docs/examples.md"))
+        .expect("read examples.md");
+    let section = md
+        .split("## MCP Sources and Result Decoding")
+        .nth(1)
+        .and_then(|s| s.split("\n## ").next())
+        .expect("MCP examples section");
+    let mut blocks = Vec::new();
+    let mut current: Option<String> = None;
+    for line in section.lines() {
+        let trimmed = line.trim_end();
+        if current.is_none() {
+            if trimmed == "```yaml" {
+                current = Some(String::new());
+            }
+        } else if trimmed == "```" {
+            if let Some(block) = current.take() {
+                blocks.push(block);
+            }
+        } else if let Some(buf) = current.as_mut() {
+            buf.push_str(line);
+            buf.push('\n');
+        }
+    }
+    assert!(!blocks.is_empty(), "no yaml examples in the MCP section");
+    let v = validator();
+    for block in &blocks {
+        let json = to_json(block);
+        let errors: Vec<String> = v.iter_errors(&json).map(|e| e.to_string()).collect();
+        assert!(errors.is_empty(), "schema rejects example:\n{block}\n{errors:?}");
+        spec::parse(block).unwrap_or_else(|e| panic!("parser rejects example:\n{block}\n{e}"));
+    }
+}
+
 /// CHA-48: the schema's `FontWeight` accepts the weights the renderer accepts
 /// (a whole number from 1 to 1000, or normal, bold, bolder, lighter) and
 /// rejects the ones it rejects, in a Style component and an inline style. The
@@ -448,4 +625,34 @@ fn font_weight_schema_matches_the_renderer() {
             "renderer accepts weight {bad}"
         );
     }
+}
+
+/// CHA-60: serializing a parsed spec without MCP fields must not emit nulls
+/// for the new optional fields, and the serialized spec stays valid against
+/// the published schema so serde round-trips and schema validation agree.
+#[test]
+fn serialized_chart_without_mcp_fields_validates() {
+    let yaml = chart(&format!(
+        "data:\n  rows:\n    - {{ month: Jan, revenue: 1 }}\n{BAR}"
+    ));
+    let parsed = assert_valid("serialized chart without MCP fields", &yaml);
+    let json = serde_json::to_value(&parsed).expect("serialize parsed spec");
+    let data = json.get("data").expect("data field");
+    for key in ["mcp", "tool", "arguments", "result"] {
+        assert!(data.get(key).is_none(), "expected `{key}` to be omitted, got {json}");
+    }
+    let errors: Vec<String> = validator().iter_errors(&json).map(|e| e.to_string()).collect();
+    assert!(errors.is_empty(), "serialized chart fails schema: {}", errors.join("; "));
+
+    let mcp_yaml = chart(&format!(
+        "data:\n  mcp: trakkt\n  tool: list_issues\n  arguments: {{ team_key: KYO }}\n  result: {{ format: records, path: results }}\n{BAR}"
+    ));
+    let mcp_parsed = assert_valid("serialized MCP chart", &mcp_yaml);
+    let mcp_json = serde_json::to_value(&mcp_parsed).expect("serialize parsed MCP spec");
+    let mcp_errors: Vec<String> = validator().iter_errors(&mcp_json).map(|e| e.to_string()).collect();
+    assert!(
+        mcp_errors.is_empty(),
+        "serialized MCP chart fails schema: {}",
+        mcp_errors.join("; ")
+    );
 }

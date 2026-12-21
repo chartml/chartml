@@ -592,6 +592,7 @@ visualize:
         }),
         datasource: Some("warehouse".into()),
         query: Some("SELECT 1".into()),
+        ..Default::default()
     };
     let key = chartml_core::resolver::Resolver::key_for(&inline, None);
     chartml.resolver().invalidate(key).await;
@@ -817,6 +818,7 @@ async fn test_http_provider_request_headers_override() {
             cache: None,
             datasource: None,
             query: None,
+            ..Default::default()
         },
         cache: None,
         headers: HashMap::new(),

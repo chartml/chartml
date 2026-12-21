@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use async_trait::async_trait;
 
 use crate::data::{DataTable, Row};
+use crate::result::{decode_result, shape_name, table_from_object_array, ResultFormat, ResultSpec};
 
 use super::{DataSourceProvider, FetchError, FetchRequest, FetchResult};
 
@@ -145,7 +146,9 @@ impl DataSourceProvider for HttpProvider {
             .await
             .map_err(|e| FetchError::DecodeFailed(format!("body read failed: {e}")))?;
 
-        let data = if content_type.starts_with("application/vnd.apache.arrow") {
+        let data = if let Some(result) = request.spec.result.as_ref() {
+            decode_http_result(&bytes, result)?
+        } else if content_type.starts_with("application/vnd.apache.arrow") {
             DataTable::from_ipc_bytes(&bytes)
                 .map_err(|e| FetchError::DecodeFailed(format!("Arrow IPC decode failed: {e}")))?
         } else {
@@ -157,6 +160,34 @@ impl DataSourceProvider for HttpProvider {
             metadata: HashMap::new(),
         })
     }
+}
+
+/// Decode an HTTP response body using the spec's `result:` block.
+///
+/// `csv` reads the body as UTF-8 text and hands it to the CSV decoder as a
+/// JSON string; `records` and `columns_rows` parse the body as JSON and hand
+/// the value to the shared decoder. Both are strict: no fallback to the
+/// wrapper-key guessing used when `result` is absent.
+fn decode_http_result(bytes: &[u8], result: &ResultSpec) -> Result<DataTable, FetchError> {
+    let payload = match result.format {
+        ResultFormat::Csv => {
+            let text = std::str::from_utf8(bytes).map_err(|err| {
+                FetchError::DecodeFailed(format!(
+                    "result.format `csv`: expected UTF-8 CSV text, found invalid UTF-8: {err}"
+                ))
+            })?;
+            serde_json::Value::String(text.to_string())
+        }
+        ResultFormat::Records | ResultFormat::ColumnsRows => {
+            serde_json::from_slice(bytes).map_err(|err| {
+                FetchError::DecodeFailed(format!(
+                    "result.format `{}`: expected JSON payload, found invalid JSON: {err}",
+                    result.format.as_str()
+                ))
+            })?
+        }
+    };
+    decode_result(&payload, result)
 }
 
 /// Decode an HTTP response body as JSON and convert to a `DataTable`.
@@ -193,36 +224,21 @@ fn decode_json_to_table(bytes: &[u8]) -> Result<DataTable, FetchError> {
         other => {
             return Err(FetchError::DecodeFailed(format!(
                 "JSON response must be an array of objects or an object with a `rows`/`data`/`results` array; got: {}",
-                discriminant_name(&other),
+                shape_name(&other),
             )));
         }
     };
 
-    let rows: Vec<Row> = array
-        .into_iter()
-        .map(|v| match v {
-            serde_json::Value::Object(map) => Ok(map.into_iter().collect::<Row>()),
-            other => Err(FetchError::DecodeFailed(format!(
+    table_from_object_array(
+        &array,
+        |_, other| {
+            FetchError::DecodeFailed(format!(
                 "JSON array entries must be objects, got: {}",
-                discriminant_name(&other),
-            ))),
-        })
-        .collect::<Result<Vec<Row>, FetchError>>()?;
-
-    DataTable::from_rows(&rows)
-        .map_err(|e| FetchError::DecodeFailed(format!("from_rows failed: {e}")))
-}
-
-/// Pretty-print a JSON value's variant for error messages.
-fn discriminant_name(value: &serde_json::Value) -> &'static str {
-    match value {
-        serde_json::Value::Null => "null",
-        serde_json::Value::Bool(_) => "bool",
-        serde_json::Value::Number(_) => "number",
-        serde_json::Value::String(_) => "string",
-        serde_json::Value::Array(_) => "array",
-        serde_json::Value::Object(_) => "object",
-    }
+                shape_name(other),
+            ))
+        },
+        |err| FetchError::DecodeFailed(format!("from_rows failed: {err}")),
+    )
 }
 
 #[cfg(test)]
@@ -258,6 +274,7 @@ mod tests {
             cache: None,
             datasource: None,
             query: None,
+            ..Default::default()
         };
         let result = provider.fetch(empty_request(spec)).await.unwrap();
         assert_eq!(result.data.num_rows(), 2);
@@ -274,6 +291,7 @@ mod tests {
             cache: None,
             datasource: None,
             query: None,
+            ..Default::default()
         };
         let result = provider.fetch(empty_request(spec)).await.unwrap();
         assert_eq!(result.data.num_rows(), 0);
@@ -290,6 +308,7 @@ mod tests {
             cache: None,
             datasource: None,
             query: None,
+            ..Default::default()
         };
         let err = provider.fetch(empty_request(spec)).await.unwrap_err();
         assert!(matches!(err, FetchError::DecodeFailed(_)));

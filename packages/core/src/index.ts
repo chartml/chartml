@@ -38,6 +38,8 @@ export type {
   FetchRequest,
   FetchResult,
   InlineDataSpec,
+  ResultFormat,
+  ResultSpec,
   ProviderCallback,
   ProgressEventDto,
   CacheHitEventDto,
@@ -136,10 +138,12 @@ export class ChartML {
 
   /**
    * Register a `DataSourceProvider` callback under a dispatch key. The key
-   * matches `data: { provider: <kind>, ... }` in the YAML; built-in kinds
-   * (`"inline"`, `"http"`) are pre-registered. The `"datasource"` slot is
+   * matches `data: { provider: <kind>, ... }` in the YAML, and a block with
+   * `mcp:` dispatches to the `"mcp"` slot. Built-in kinds (`"inline"`,
+   * `"http"`) are pre-registered. The `"datasource"` and `"mcp"` slots are
    * intentionally empty — consumers using `data: { datasource: ..., query:
-   * ... }` MUST register their own provider under that key.
+   * ... }` or `data: { mcp: ..., tool: ..., result: ... }` MUST register a
+   * provider under that key.
    *
    * Re-registration replaces the previous provider for the kind.
    */
