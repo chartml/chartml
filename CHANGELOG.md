@@ -31,6 +31,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   persistent cache was still opening skipped it, so it neither read nor wrote
   that cache. Such callers now wait for it to open. A first fetch that is
   dropped while the cache is opening no longer leaves it unopened.
+- **`chartml-core`**, **`@chartml/core`**: a fetch that was dropped before it
+  was answered stayed in flight, so a later fetch of the same source could be
+  answered with what it had been told before. One source failing drops the
+  others of its chart, so a retry after putting the cause right (signing in)
+  could fail once more. A request that nobody is waiting for is now discarded.
 
 ## [6.1.0] - 2026-12-22
 

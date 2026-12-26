@@ -419,7 +419,7 @@ pub struct Resolver {
     /// eagerly via `set_persistent_cache` (`Ready`) or lazily via
     /// `set_persistent_cache_factory` (`Deferred` — resolved on first fetch).
     persistent: Lock<PersistentSlot>,
-    inflight: SharedRef<Lock<HashMap<u64, SharedFetch>>>,
+    inflight: InflightMap,
     providers: Lock<HashMap<String, Arc<dyn DataSourceProvider>>>,
     /// Optional hook impl. Wrapped in `Lock<Option<...>>` so `set_hooks`
     /// works without `&mut self` (the resolver lives behind a `SharedRef`).
@@ -481,6 +481,49 @@ struct FetchWithBatches {
 }
 
 type SharedFetch = Shared<ResolverFuture<Result<FetchWithBatches, FetchError>>>;
+
+type InflightMap = SharedRef<Lock<HashMap<u64, Inflight>>>;
+
+/// One request in flight, and how many `fetch` calls are waiting on it.
+struct Inflight {
+    fetch: SharedFetch,
+    waiters: usize,
+}
+
+/// One `fetch` call's wait on an in-flight request. Dropping it gives the wait
+/// up. The entry goes once an answer has arrived, so later calls dispatch again
+/// rather than replay it (errors are retried, not stuck), and also when the
+/// last waiter leaves without one: left behind, the next call would be answered
+/// with what the abandoned request had been told before.
+struct InflightWait {
+    inflight: InflightMap,
+    key: u64,
+    /// Never polled, so `ptr_eq` can compare it. Waiters await a clone.
+    fetch: SharedFetch,
+    answered: bool,
+}
+
+impl Drop for InflightWait {
+    fn drop(&mut self) {
+        // Bound outside the lock's scope: dropping the request may run a
+        // provider's destructors, which must not find the map locked.
+        let _removed = {
+            let mut inflight = self.inflight.write_lock("inflight");
+            match inflight.get_mut(&self.key) {
+                // A newer request under the same key is not this wait's.
+                Some(entry) if entry.fetch.ptr_eq(&self.fetch) => {
+                    entry.waiters -= 1;
+                    if self.answered || entry.waiters == 0 {
+                        inflight.remove(&self.key)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        };
+    }
+}
 
 impl Default for Resolver {
     fn default() -> Self {
@@ -858,14 +901,10 @@ impl Resolver {
         // ── In-flight dedup ──
         // If another fetch for the same key is already in flight, await its
         // shared future. Otherwise install a new shared future and run it.
-        let shared = self.intern_inflight(key, request, primary, persistent);
-        let result = shared.await;
-
-        // Cleanup: drop the inflight slot whether the fetch succeeded or
-        // failed so subsequent calls re-dispatch instead of replaying a
-        // stale terminal state. Errors clear too — failed fetches should
-        // retry, not stick.
-        self.inflight.write_lock("inflight").remove(&key);
+        let mut wait = self.join_inflight(key, request, primary, persistent);
+        let result = wait.fetch.clone().await;
+        wait.answered = true;
+        drop(wait);
 
         match result {
             Ok(fetched) => {
@@ -895,19 +934,25 @@ impl Resolver {
         }
     }
 
-    /// Get-or-insert the in-flight `Shared` future for a key. Returns a
-    /// clone of the `Shared` so the caller can `await` it; the original
-    /// stays in the map until removed by the caller.
-    fn intern_inflight(
+    /// Start waiting on the in-flight request for a key, starting the request
+    /// if there is none.
+    fn join_inflight(
         &self,
         key: u64,
         request: FetchRequest,
         primary: CacheBackendRef,
         persistent: Option<CacheBackendRef>,
-    ) -> SharedFetch {
+    ) -> InflightWait {
+        let wait = |fetch: SharedFetch| InflightWait {
+            inflight: self.inflight.clone(),
+            key,
+            fetch,
+            answered: false,
+        };
         let mut inflight = self.inflight.write_lock("inflight");
-        if let Some(existing) = inflight.get(&key) {
-            return existing.clone();
+        if let Some(existing) = inflight.get_mut(&key) {
+            existing.waiters += 1;
+            return wait(existing.fetch.clone());
         }
 
         // Build the work future: dispatch to the right provider, write to
@@ -968,8 +1013,14 @@ impl Resolver {
         let boxed: ResolverFuture<Result<FetchWithBatches, FetchError>> = work.boxed_local();
 
         let future = boxed.shared();
-        inflight.insert(key, future.clone());
-        future
+        inflight.insert(
+            key,
+            Inflight {
+                fetch: future.clone(),
+                waiters: 1,
+            },
+        );
+        wait(future)
     }
 
     /// Snapshot the provider map for use inside the inflight future. We
