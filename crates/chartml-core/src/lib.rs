@@ -906,17 +906,13 @@ impl ChartML {
         let mut cache_misses: Vec<String> = Vec::new();
         let mut per_source: HashMap<String, HashMap<String, serde_json::Value>> = HashMap::new();
         let mut batch_map: IndexMap<String, (SchemaRef, Vec<RecordBatch>)> = IndexMap::new();
-        let mut any_batch_source = false;
 
         let chart_sources: IndexMap<String, DataTable> = match &normalized_data {
             DataRef::Named(name) => {
                 let table = sources.remove(name).ok_or_else(|| {
                     ChartError::DataError(format!("Named data source '{name}' not found"))
                 })?;
-                let batch = table.record_batch().clone();
-                let schema = batch.schema();
-                batch_map.insert(name.clone(), (schema, vec![batch]));
-                any_batch_source = true;
+                batch_map.insert(name.clone(), source_batches(None, &table));
                 let mut map = IndexMap::new();
                 map.insert(name.clone(), table);
                 map
@@ -935,13 +931,10 @@ impl ChartML {
                     &mut cache_hits,
                     &mut cache_misses,
                 );
-                if let Some(batch_result) = outcome.batches {
-                    batch_map.insert(
-                        "source".to_string(),
-                        (batch_result.schema, batch_result.batches),
-                    );
-                    any_batch_source = true;
-                }
+                batch_map.insert(
+                    "source".to_string(),
+                    source_batches(outcome.batches, &outcome.result.data),
+                );
                 if !outcome.result.metadata.is_empty() {
                     per_source.insert("source".to_string(), outcome.result.metadata);
                 }
@@ -988,10 +981,7 @@ impl ChartML {
                 let mut out: IndexMap<String, DataTable> = IndexMap::new();
                 for name in map.keys() {
                     if let Some(table) = prefetched.shift_remove(name) {
-                        let batch = table.record_batch().clone();
-                        let schema = batch.schema();
-                        batch_map.insert(name.clone(), (schema, vec![batch]));
-                        any_batch_source = true;
+                        batch_map.insert(name.clone(), source_batches(None, &table));
                         out.insert(name.clone(), table);
                     } else if let Some(outcome) = dispatched_by_name.remove(name) {
                         classify_outcome(
@@ -1000,13 +990,10 @@ impl ChartML {
                             &mut cache_hits,
                             &mut cache_misses,
                         );
-                        if let Some(batch_result) = outcome.batches {
-                            batch_map.insert(
-                                name.clone(),
-                                (batch_result.schema, batch_result.batches),
-                            );
-                            any_batch_source = true;
-                        }
+                        batch_map.insert(
+                            name.clone(),
+                            source_batches(outcome.batches, &outcome.result.data),
+                        );
                         if !outcome.result.metadata.is_empty() {
                             per_source.insert(name.clone(), outcome.result.metadata);
                         }
@@ -1039,7 +1026,7 @@ impl ChartML {
         Ok(FetchedChart {
             spec: chart_spec,
             sources: chart_sources,
-            batch_sources: if any_batch_source { Some(batch_map) } else { None },
+            batch_sources: Some(batch_map),
             metadata: FetchMetadata {
                 refreshed_at,
                 cache_hits,
@@ -1608,6 +1595,22 @@ fn classify_outcome(
         cache_hits.push(name.to_string());
     } else {
         cache_misses.push(name.to_string());
+    }
+}
+
+/// One source's entry in the transform's input: the provider's own batches when
+/// it was just fetched, otherwise its table (a cache hit or a registered
+/// source). Every source needs an entry, or the transform cannot see it.
+fn source_batches(
+    fetched: Option<resolver::FetchBatchResult>,
+    table: &DataTable,
+) -> (SchemaRef, Vec<RecordBatch>) {
+    match fetched {
+        Some(result) => (result.schema, result.batches),
+        None => {
+            let batch = table.record_batch().clone();
+            (batch.schema(), vec![batch])
+        }
     }
 }
 

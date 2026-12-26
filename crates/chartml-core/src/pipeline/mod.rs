@@ -44,9 +44,9 @@ pub use render_options::RenderOptions;
 pub struct FetchedChart {
     pub spec: ChartSpec,
     pub sources: IndexMap<String, DataTable>,
-    /// Original provider batches per source. Populated on cache miss (from
-    /// `fetch_batches`) or from pre-registered DataTables. When present,
-    /// `transform_batches()` is called instead of `transform()`.
+    /// Batches per source, under the same names as `sources`: the provider's
+    /// own batches for a source just fetched, otherwise the source's table.
+    /// When present, `transform_batches()` is called instead of `transform()`.
     pub batch_sources: Option<IndexMap<String, (SchemaRef, Vec<RecordBatch>)>>,
     pub metadata: FetchMetadata,
 }

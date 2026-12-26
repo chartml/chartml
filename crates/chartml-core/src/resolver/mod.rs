@@ -380,20 +380,16 @@ enum PersistentSlot {
     None,
     /// Backend already constructed and ready to use.
     Ready(CacheBackendRef),
-    /// Lazy factory — will be invoked on the first `fetch()` call. The inner
-    /// `Option` is `take()`-d once so only one caller runs the factory;
-    /// concurrent callers that find `None` inside skip tier-2 for that fetch.
-    Deferred(Option<BoxPersistentFactory>),
+    /// Lazy factory — run by the first `fetch()`. Every caller that arrives
+    /// before it finishes awaits the same future, and whichever is still
+    /// there drives it, so a dropped caller does not lose it.
+    Deferred(PersistentOpen),
 }
 
-/// Boxed lazy factory for the persistent cache backend.
-/// On native the closure and its returned future must be `Send` so the
-/// resolver stays compatible with `tokio::spawn`. On WASM `?Send` is fine
-/// because the runtime is single-threaded.
-#[cfg(not(target_arch = "wasm32"))]
-type BoxPersistentFactory = Box<dyn FnOnce() -> ResolverFuture<Option<CacheBackendRef>> + Send>;
-#[cfg(target_arch = "wasm32")]
-type BoxPersistentFactory = Box<dyn FnOnce() -> ResolverFuture<Option<CacheBackendRef>>>;
+/// The one construction of a lazy persistent cache backend. On native the
+/// factory and its future must be `Send` so the resolver stays compatible with
+/// `tokio::spawn`; on WASM `?Send` is fine.
+type PersistentOpen = Shared<ResolverFuture<Option<CacheBackendRef>>>;
 
 /// Provider dispatch + cache + dedup orchestration.
 ///
@@ -563,8 +559,9 @@ impl Resolver {
         F: FnOnce() -> Fut + Send + 'static,
         Fut: std::future::Future<Output = Option<CacheBackendRef>> + Send + 'static,
     {
+        let open = async move { factory().await }.boxed().shared();
         let mut guard = self.persistent.write_lock("persistent cache");
-        *guard = PersistentSlot::Deferred(Some(Box::new(move || Box::pin(factory()))));
+        *guard = PersistentSlot::Deferred(open);
     }
 
     /// Set the tier-2 (persistent) cache to a lazy factory. The factory is
@@ -580,8 +577,9 @@ impl Resolver {
         F: FnOnce() -> Fut + 'static,
         Fut: std::future::Future<Output = Option<CacheBackendRef>> + 'static,
     {
+        let open = async move { factory().await }.boxed_local().shared();
         let mut guard = self.persistent.write_lock("persistent cache");
-        *guard = PersistentSlot::Deferred(Some(Box::new(move || Box::pin(factory()))));
+        *guard = PersistentSlot::Deferred(open);
     }
 
     /// Enable IndexedDB-backed persistent caching. The database is opened
@@ -641,43 +639,31 @@ impl Resolver {
 
     /// Resolve the tier-2 cache, lazily initializing the factory if needed.
     /// Returns the backend handle (or `None`). Used by `fetch()` — the only
-    /// path that should trigger lazy init.
+    /// path that should trigger lazy init. Callers that arrive while it is
+    /// being constructed wait for it.
     ///
     /// Lock discipline: the sync lock is NEVER held across an `.await`.
-    /// The factory closure is `take()`-d under a write lock, the lock is
-    /// dropped, then the factory's returned future is awaited. The result
-    /// is written back under a fresh write lock.
     async fn resolve_persistent(&self) -> Option<CacheBackendRef> {
-        // Fast path — no write lock needed
-        {
+        let open = {
             let guard = self.persistent.read_lock("persistent cache");
             match &*guard {
                 PersistentSlot::None => return None,
                 PersistentSlot::Ready(b) => return Some(b.clone()),
-                PersistentSlot::Deferred(_) => {} // fall through to slow path
-            }
-        }
-
-        // Slow path — take the factory under write lock, release, then await
-        let factory = {
-            let mut guard = self.persistent.write_lock("persistent cache");
-            match &mut *guard {
-                PersistentSlot::Deferred(opt) => opt.take(),
-                PersistentSlot::Ready(b) => return Some(b.clone()),
-                PersistentSlot::None => return None,
+                PersistentSlot::Deferred(open) => open.clone(),
             }
         };
 
-        let Some(factory) = factory else {
-            // Another caller already took the factory; skip tier-2 for this fetch
-            return None;
-        };
+        // Await a clone: `open` stays unpolled, so `ptr_eq` can still compare it.
+        let result = open.clone().await;
 
-        let result = factory().await;
+        // Settle the slot only if it still holds the factory awaited here; a
+        // `set_persistent_cache*` call may have replaced it meanwhile.
         let mut guard = self.persistent.write_lock("persistent cache");
-        match &result {
-            Some(backend) => *guard = PersistentSlot::Ready(backend.clone()),
-            None => *guard = PersistentSlot::None,
+        if matches!(&*guard, PersistentSlot::Deferred(current) if current.ptr_eq(&open)) {
+            *guard = match &result {
+                Some(backend) => PersistentSlot::Ready(backend.clone()),
+                None => PersistentSlot::None,
+            };
         }
         result
     }
@@ -1622,6 +1608,23 @@ mod tests {
         let result = resolver.resolve_persistent().await;
         assert!(result.is_some());
         // After resolution the slot is Ready — sync snapshot works now
+        assert!(resolver.persistent_snapshot_if_ready().is_some());
+    }
+
+    #[tokio::test]
+    async fn test_persistent_cache_set_while_factory_runs_is_kept() {
+        let resolver = Resolver::new();
+        let (opened, open) = tokio::sync::oneshot::channel::<()>();
+        resolver.set_persistent_cache_factory(move || async move {
+            open.await.expect("sender lives until sent");
+            None
+        });
+        let replace = async {
+            resolver.set_persistent_cache(SharedRef::new(MockBackend));
+            opened.send(()).expect("the factory is waiting");
+        };
+        let (first, ()) = futures::join!(resolver.resolve_persistent(), replace);
+        assert!(first.is_none());
         assert!(resolver.persistent_snapshot_if_ready().is_some());
     }
 
