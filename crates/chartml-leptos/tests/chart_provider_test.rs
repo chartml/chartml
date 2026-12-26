@@ -35,7 +35,7 @@ use chartml_chart_metric::MetricRenderer;
 use chartml_core::data::DataTable;
 use chartml_core::resolver::{DataSourceProvider, FetchError, FetchRequest, FetchResult};
 use chartml_core::ChartML;
-use chartml_leptos::{ChartMLChart, ChartMLRef, ProviderRef};
+use chartml_leptos::{ChartError, ChartMLChart, ChartMLRef, ErrorRenderer, ProviderRef};
 use leptos::prelude::*;
 use serde_json::json;
 use wasm_bindgen::prelude::*;
@@ -453,6 +453,115 @@ async fn test_chart_shows_error_state_with_retry() {
         rendered_svg_host(&root).is_some(),
         "SVG host must be populated after the retry succeeds",
     );
+}
+
+/// Mount a chart that has an `error_view`.
+fn mount_chart_with_error_view(
+    root: &web_sys::HtmlDivElement,
+    provider: ProviderRef,
+    error_view: ErrorRenderer,
+) -> leptos::mount::UnmountHandle<
+    <leptos::tachys::view::any_view::AnyView as leptos::tachys::view::Render>::State,
+> {
+    let chartml = build_chartml();
+    leptos::mount::mount_to(root.clone().into(), move || {
+        view! {
+            <ChartMLChart
+                spec=Signal::derive(|| datasource_spec().to_string())
+                chartml=chartml.clone()
+                provider=provider.clone()
+                error_view=error_view.clone()
+            />
+        }
+        .into_any()
+    })
+}
+
+fn always_failing_provider() -> ProviderRef {
+    Arc::new(RecordingProvider::new(sample_table()).fail_first(u32::MAX))
+}
+
+fn find(root: &web_sys::Element, selector: &str) -> Option<web_sys::Element> {
+    root.query_selector(selector).expect("a static selector")
+}
+
+/// An `error_view` returning `None` leaves ChartML's error block exactly as a
+/// chart without the prop draws it, and is told the text that block shows.
+#[wasm_bindgen_test]
+async fn test_error_view_returning_none_keeps_the_error_block() {
+    let plain = fresh_mount_root();
+    let _plain = mount_chart_with_provider(
+        &plain,
+        build_chartml(),
+        always_failing_provider(),
+        datasource_spec(),
+    );
+
+    let told: Arc<Mutex<Vec<String>>> = Arc::default();
+    let messages = told.clone();
+    let declined = fresh_mount_root();
+    let _declined = mount_chart_with_error_view(
+        &declined,
+        always_failing_provider(),
+        Arc::new(move |error: ChartError| {
+            messages.lock().expect("messages").push(error.message);
+            None
+        }),
+    );
+
+    yield_to_event_loop(250).await;
+
+    let expected = find(&plain, ".chartml-error").expect("the plain chart failed");
+    let actual = find(&declined, ".chartml-error").expect("the error block is kept");
+    assert_eq!(actual.outer_html(), expected.outer_html());
+    let shown = find(&actual, "p").and_then(|p| p.text_content()).expect("a message");
+    assert_eq!(*told.lock().expect("messages"), vec![shown]);
+}
+
+/// A view from `error_view` replaces the whole error block; its retry fetches
+/// again, and the success that follows removes it.
+#[wasm_bindgen_test]
+async fn test_error_view_replaces_the_error_block_and_retries() {
+    let root = fresh_mount_root();
+    let provider = RecordingProvider::new(sample_table()).fail_first(1);
+    let calls = provider.calls_handle();
+    let _handle = mount_chart_with_error_view(
+        &root,
+        Arc::new(provider),
+        Arc::new(|error: ChartError| {
+            let retry = error.retry;
+            Some(
+                view! {
+                    <div class="host-error" role="alert">
+                        <p>{error.message}</p>
+                        <button type="button" on:click=move |_| retry.run(())>"Again"</button>
+                    </div>
+                }
+                .into_any(),
+            )
+        }),
+    );
+
+    yield_to_event_loop(250).await;
+
+    let host = find(&root, ".host-error").expect("the host's view");
+    assert!(host
+        .text_content()
+        .expect("text")
+        .contains("synthetic transient failure 1"));
+    assert!(find(&root, ".chartml-error").is_none(), "ChartML's block is replaced");
+    assert!(find(&root, ".chartml-retry-button").is_none());
+
+    find(&host, "button")
+        .expect("the host's button")
+        .dyn_into::<web_sys::HtmlElement>()
+        .expect("a button is an HTMLElement")
+        .click();
+    yield_to_event_loop(250).await;
+
+    assert_eq!(*calls.lock().expect("calls"), 2);
+    assert!(find(&root, ".host-error").is_none(), "removed after the success");
+    assert!(rendered_svg_host(&root).is_some());
 }
 
 /// Auto-refresh interval fires on its TTL cadence. With a 1s TTL, the

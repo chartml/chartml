@@ -29,6 +29,21 @@ use crate::tooltip::TooltipState;
 /// Custom tooltip renderer type.
 pub type TooltipRenderer = Arc<dyn Fn(&ElementData) -> AnyView + Send + Sync>;
 
+/// A failed chart, as given to a host's [`ErrorRenderer`].
+#[derive(Debug, Clone)]
+pub struct ChartError {
+    /// The text ChartML's own error block shows.
+    pub message: String,
+    /// Fetches the chart again, as ChartML's own Retry button does. It belongs
+    /// to the chart: running it after the chart is unmounted panics, so a host
+    /// that may hold it longer than its view calls `try_run`.
+    pub retry: Callback<()>,
+}
+
+/// A host's own view for a failed chart. See the `error_view` prop of
+/// [`ChartMLChart`].
+pub type ErrorRenderer = Arc<dyn Fn(ChartError) -> Option<AnyView> + Send + Sync>;
+
 #[cfg(target_arch = "wasm32")]
 /// Default TTL applied when an `autoRefresh: true` source omits an explicit
 /// `cache.ttl`. Mirrors `chartml_core::resolver::DEFAULT_TTL` (5 minutes) so
@@ -382,6 +397,13 @@ pub fn ChartMLChart(
     /// Optional custom tooltip renderer
     #[prop(optional)]
     tooltip: Option<TooltipRenderer>,
+    /// The host's own view for a failed chart. A returned view replaces the
+    /// whole `div.chartml-error` block, including its `role="alert"` and its
+    /// Retry button, so the view must announce the error itself and offer
+    /// [`ChartError::retry`]. `None`, like leaving the prop out, shows
+    /// ChartML's own block, so a host can replace it for some failures only.
+    #[prop(optional)]
+    error_view: Option<ErrorRenderer>,
     /// Shared reactive param values — when updated by controls, charts re-render
     #[prop(optional)]
     param_values: Option<RwSignal<ParamValues>>,
@@ -1032,6 +1054,8 @@ pub fn ChartMLChart(
     }
 
 
+    let retry = Callback::new(move |()| refresh_count.update(|c| *c = c.wrapping_add(1)));
+
     view! {
         <div
             class=container_class
@@ -1066,23 +1090,29 @@ pub fn ChartMLChart(
                 })
             }}
 
-            // Error display + retry button. The retry button bumps
-            // `refresh_count`, which the main fetch effect subscribes to
-            // and re-runs the pipeline against the current YAML.
+            // Error display + retry button, or the host's view of the
+            // failure. Retrying bumps `refresh_count`, which the main fetch
+            // effect subscribes to and re-runs the pipeline against the
+            // current YAML.
             {move || {
-                last_error.try_get().flatten().map(|msg| view! {
-                    <div class="chartml-error" role="alert">
-                        <p style="color: #dc3545; font-family: monospace; padding: 12px; background: #fff5f5; border: 1px solid #dc3545; border-radius: 4px;">
-                            {msg}
-                        </p>
-                        <button
-                            class="chartml-retry-button"
-                            type="button"
-                            on:click=move |_| { refresh_count.update(|c| *c = c.wrapping_add(1)); }
-                        >
-                            "Retry"
-                        </button>
-                    </div>
+                last_error.try_get().flatten().map(|msg| {
+                    error_view
+                        .as_ref()
+                        .and_then(|view| view(ChartError { message: msg.clone(), retry }))
+                        .unwrap_or_else(|| view! {
+                            <div class="chartml-error" role="alert">
+                                <p style="color: #dc3545; font-family: monospace; padding: 12px; background: #fff5f5; border: 1px solid #dc3545; border-radius: 4px;">
+                                    {msg}
+                                </p>
+                                <button
+                                    class="chartml-retry-button"
+                                    type="button"
+                                    on:click=move |_| retry.run(())
+                                >
+                                    "Retry"
+                                </button>
+                            </div>
+                        }.into_any())
                 })
             }}
 
