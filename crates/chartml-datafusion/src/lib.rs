@@ -6,6 +6,7 @@
 pub mod conversion;
 pub mod sql_builder;
 pub mod stages;
+mod statements;
 
 use async_trait::async_trait;
 use arrow::array::RecordBatch;

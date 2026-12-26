@@ -11,6 +11,7 @@ use chartml_core::spec::AggregateSpec;
 use datafusion::prelude::*;
 
 use crate::sql_builder;
+use crate::statements::run_statement;
 
 /// Name of the synthetic row-number column injected for insertion-order
 /// preservation.
@@ -44,8 +45,7 @@ async fn register_numbered_source(
         "SELECT *, ROW_NUMBER() OVER () AS \"{}\" FROM {}",
         ROW_NUM_COL, source
     );
-    let df = ctx
-        .sql(&sql)
+    let df = run_statement(ctx, &sql)
         .await
         .map_err(|e| ChartError::DataError(format!("Row-number SQL error: {}", e)))?;
     let batches = df
@@ -190,8 +190,7 @@ async fn run_sql(
     ctx: &SessionContext,
     sql: &str,
 ) -> Result<Vec<arrow::array::RecordBatch>, ChartError> {
-    let df = ctx
-        .sql(sql)
+    let df = run_statement(ctx, sql)
         .await
         .map_err(|e| ChartError::DataError(format!("Aggregate stage SQL error: {}", e)))?;
     df.collect()
