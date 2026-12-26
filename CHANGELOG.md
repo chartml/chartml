@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [6.2.0] - 2026-12-26
+
+### Added
+
+- **`chartml-leptos`**: `ChartMLChart` takes an optional `error_view`
+  (`ErrorRenderer`), the host's own view for a failed chart. It receives a
+  `ChartError` with the message ChartML would show and a `retry` callback. A
+  returned view replaces the whole `.chartml-error` block, including its
+  `role="alert"`; `None`, or no `error_view`, keeps ChartML's block. The new
+  public field on `ChartMLChartProps` breaks code that builds that struct with
+  a literal; 6.2.0 ships this as a minor release, and `view!` and the props
+  builder are unaffected.
+
+### Fixed
+
+- **`chartml-core`**, **`@chartml/core`**: a transform over several named
+  sources failed with "table not found" when some were served from a cache and
+  others were fetched or registered by the host. Every source now reaches the
+  transform. `FetchedChart::batch_sources` from `fetch` now always holds every
+  source.
+- **`chartml-core`**, **`@chartml/core`**: a fetch that arrived while the
+  persistent cache was still opening skipped it, so it neither read nor wrote
+  that cache. Such callers now wait for it to open. A first fetch that is
+  dropped while the cache is opening no longer leaves it unopened.
+
 ## [6.1.0] - 2026-12-22
 
 ### Added

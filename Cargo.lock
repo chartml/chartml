@@ -615,7 +615,7 @@ dependencies = [
 
 [[package]]
 name = "chartml-core"
-version = "6.1.0"
+version = "6.2.0"
 dependencies = [
  "arrow",
  "async-trait",
@@ -703,7 +703,7 @@ dependencies = [
 
 [[package]]
 name = "chartml-leptos"
-version = "6.1.0"
+version = "6.2.0"
 dependencies = [
  "async-trait",
  "chartml-chart-cartesian",
