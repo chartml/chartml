@@ -6,7 +6,7 @@ pub mod params_ui;
 pub mod table_pager;
 pub mod tooltip;
 
-pub use chart::{ChartMLChart, TooltipRenderer};
+pub use chart::{ChartError, ChartMLChart, ErrorRenderer, TooltipRenderer};
 pub use element::render_element;
 #[cfg(target_arch = "wasm32")]
 pub use table_pager::TablePager;
