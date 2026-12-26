@@ -4,6 +4,8 @@ use chartml_core::error::ChartError;
 use chartml_core::spec::SqlSpec;
 use datafusion::prelude::*;
 
+use crate::statements::run_statement;
+
 /// Replace `{sourceName}` placeholders in a SQL string with the actual table name.
 fn replace_placeholders(sql: &str, source_name: &str, table_name: &str) -> String {
     // Replace {sourceName} with the quoted table name
@@ -49,7 +51,7 @@ pub async fn execute(
 
     // Execute setup statements (all but the last)
     for sql in &resolved[..resolved.len() - 1] {
-        ctx.sql(sql)
+        run_statement(ctx, sql)
             .await
             .map_err(|e| ChartError::DataError(format!("SQL stage setup error: {}", e)))?
             .collect()
@@ -61,8 +63,7 @@ pub async fn execute(
     let final_sql = &resolved[resolved.len() - 1];
     let output_table = format!("__stage_sql_{}", current_table);
 
-    let df = ctx
-        .sql(final_sql)
+    let df = run_statement(ctx, final_sql)
         .await
         .map_err(|e| ChartError::DataError(format!("SQL stage error: {}", e)))?;
 
