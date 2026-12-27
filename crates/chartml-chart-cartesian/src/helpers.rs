@@ -4,6 +4,7 @@ use chartml_core::format::NumberFormatter;
 pub use chartml_core::format::format_value;
 use chartml_core::format::{detect_date_format, reformat_date_label};
 use chartml_core::layout::labels::{TEXT_ASCENT_FRACTION, LabelStrategy, LabelStrategyConfig, TextMetrics, measure_text, truncate_label_with_metrics};
+use chartml_core::layout::margins::Margins;
 use chartml_core::plugin::ChartConfig;
 use chartml_core::scales::{ScaleBand, ScaleLinear};
 use chartml_core::spec::{AnnotationSpec, FieldRef, FieldRefItem, MarkEncoding};
@@ -411,6 +412,65 @@ fn rotated_label_max_length(
     by_left.min(by_bottom).max(0.0)
 }
 
+/// What [`make_room_for_rotated_labels`] needs to know about an x axis.
+pub(crate) struct RotatedLabels<'a> {
+    pub chart_width: f64,
+    /// The band keys the ticks are placed by.
+    pub categories: &'a [String],
+    /// The text shown at each tick, as [`format_display_labels`] gives it.
+    pub labels: &'a [String],
+    /// Space between the x axis line and the SVG's bottom edge.
+    pub margin_bottom: f64,
+    pub has_axis_title: bool,
+    pub max_left_margin: f64,
+    pub theme: &'a Theme,
+}
+
+/// A rotated label runs down and to the left of its tick, so the first ticks
+/// have the least room. Widens the left margin until every shown label is as
+/// long as the bottom margin allows, up to `max_left_margin`; a chart whose
+/// labels already are keeps its margin.
+///
+/// Returns the plot width the labels are to be chosen for: the width before
+/// widening, so that a narrower plot cannot change which labels show or their
+/// angle.
+pub(crate) fn make_room_for_rotated_labels(margins: &mut Margins, axis: &RotatedLabels) -> f64 {
+    let plot_width = margins.inner_width(axis.chart_width);
+    let metrics = TextMetrics::from_theme_axis_label(axis.theme);
+    let config = LabelStrategyConfig { text_metrics: metrics.clone(), ..LabelStrategyConfig::default() };
+    let LabelStrategy::Rotated { skip_factor, .. } =
+        LabelStrategy::determine(axis.labels, plot_width, &config)
+    else {
+        return plot_width;
+    };
+    let longest = rotated_label_max_length(f64::INFINITY, axis.margin_bottom, axis.has_axis_title, &metrics);
+    // Where each tick is as a share of the plot width.
+    let band = ScaleBand::new(axis.categories.to_vec(), (0.0, 1.0));
+    let diag = std::f64::consts::FRAC_1_SQRT_2;
+    let needed = axis
+        .categories
+        .iter()
+        .zip(axis.labels)
+        .enumerate()
+        .filter(|(i, _)| skip_factor.is_none_or(|factor| i % factor == 0))
+        .filter_map(|(_, (category, label))| {
+            let share = band.map(category)? + band.bandwidth() / 2.0;
+            let length = measure_text(label, &metrics).min(longest);
+            // Inverts `rotated_label_max_length`'s left limit; the last term
+            // keeps rounding from cutting a label that exactly fits.
+            let room = length * diag + ROTATED_LABEL_EDGE_PAD
+                + TEXT_ASCENT_FRACTION * metrics.font_size_px * diag + 1e-6;
+            // room <= left + share * (chart_width - left - right)
+            Some((room - share * (axis.chart_width - margins.right)) / (1.0 - share))
+        })
+        .fold(0.0_f64, f64::max);
+    let widest = axis.max_left_margin.min(margins.left + plot_width * MOST_OF_PLOT_GIVEN_TO_LABELS);
+    margins.left = margins.left.max(needed.min(widest));
+    plot_width
+}
+
+/// The most of the plot width the left margin takes to hold rotated labels.
+const MOST_OF_PLOT_GIVEN_TO_LABELS: f64 = 0.25;
 /// Gap between the x axis line and a rotated label's anchor.
 const ROTATED_LABEL_OFFSET: f64 = 10.0;
 /// Space kept between a rotated label and the SVG's edge.
@@ -1763,5 +1823,27 @@ mod y_tick_target_tests {
         assert_eq!(y_tick_target((119.0, 0.0), &theme), 4);
         assert_eq!(y_tick_target((60.0, 0.0), &theme), 2);
         assert_eq!(y_tick_target((10.0, 0.0), &theme), 2);
+    }
+}
+
+#[cfg(test)]
+mod rotated_label_margin_tests {
+    use super::*;
+
+    #[test]
+    fn the_plot_keeps_three_quarters_of_its_width() {
+        let theme = Theme::default();
+        let labels: Vec<String> = (0..4).map(|i| format!("A very long category name number {i}")).collect();
+        let mut margins = Margins { top: 10.0, right: 20.0, bottom: 200.0, left: 40.0 };
+        make_room_for_rotated_labels(&mut margins, &RotatedLabels {
+            chart_width: 300.0,
+            categories: &labels,
+            labels: &labels,
+            margin_bottom: 200.0,
+            has_axis_title: false,
+            max_left_margin: 250.0,
+            theme: &theme,
+        });
+        assert_eq!(margins.left, 40.0 + (300.0 - 40.0 - 20.0) * 0.25);
     }
 }

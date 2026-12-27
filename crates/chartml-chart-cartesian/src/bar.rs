@@ -12,7 +12,7 @@ use chartml_core::layout::labels::{LabelStrategy, LabelStrategyConfig, TextMetri
 
 use chartml_core::layout::legend::{LegendBlock, LegendConfig, LegendMark};
 
-use crate::helpers::{cartesian_grid, bar_data_label, horizontal_label_position, point_data_labels, DATA_LABEL_OFFSET, emit_zero_line_if_crosses, format_value, generate_annotations, generate_x_axis, generate_x_axis_numeric, generate_x_axis_with_display, generate_y_axis_with_display, generate_y_axis_numeric, generate_y_axis_numeric_right, get_color_field, get_data_labels_config, get_field_name, get_x_format, get_y_axis_bounds, get_y_format, offset_element};
+use crate::helpers::{make_room_for_rotated_labels, RotatedLabels, cartesian_grid, bar_data_label, horizontal_label_position, point_data_labels, DATA_LABEL_OFFSET, emit_zero_line_if_crosses, format_value, generate_annotations, generate_x_axis, generate_x_axis_numeric, generate_x_axis_with_display, generate_y_axis_with_display, generate_y_axis_numeric, generate_y_axis_numeric_right, get_color_field, get_data_labels_config, get_field_name, get_x_format, get_y_axis_bounds, get_y_format, offset_element};
 
 /// Position of a bar segment within a stacked bar group.
 ///
@@ -634,6 +634,21 @@ pub fn render_bar(data: &DataTable, config: &ChartConfig) -> Result<ChartElement
         legend.reserve().apply_to(&mut margin_config);
     }
     let mut margins = calculate_margins(&margin_config);
+    // Horizontal bars have no x labels to rotate: theirs are the value ticks.
+    let margin_bottom = margins.bottom - margin_config.bottom_legend_extent();
+    let label_width = if is_horizontal {
+        None
+    } else {
+        Some(make_room_for_rotated_labels(&mut margins, &RotatedLabels {
+            chart_width: config.width,
+            categories: &categories,
+            labels: &formatted_for_strategy,
+            margin_bottom,
+            has_axis_title: has_x_axis_label,
+            max_left_margin: margin_config.max_left_margin,
+            theme: &config.theme,
+        }))
+    };
     // Horizontal single-series value labels sit past the bar end by default;
     // keep room on the right for the widest one.
     if is_horizontal && color_field.is_none() {
@@ -749,7 +764,7 @@ pub fn render_bar(data: &DataTable, config: &ChartConfig) -> Result<ChartElement
             display_label_overrides: display_labels.as_deref(),
             range: (0.0, inner_width),
             y_position: margins.top + inner_height,
-            available_width: inner_width,
+            available_width: label_width.unwrap_or(inner_width),
             x_format: x_format.as_deref(),
             chart_height: Some(inner_height),
             grid: &grid,
@@ -1524,7 +1539,17 @@ fn render_combo(
     };
     let legend_reserve = legend.as_ref().map(|l| l.reserve()).unwrap_or_default();
     legend_reserve.apply_to(&mut margin_config);
-    let margins = calculate_margins(&margin_config);
+    let mut margins = calculate_margins(&margin_config);
+    let margin_bottom = margins.bottom - margin_config.bottom_legend_extent();
+    let label_width = make_room_for_rotated_labels(&mut margins, &RotatedLabels {
+        chart_width: config.width,
+        categories: &categories,
+        labels: &crate::helpers::format_display_labels(&categories, x_format.as_deref()),
+        margin_bottom,
+        has_axis_title: has_x_axis_label,
+        max_left_margin: margin_config.max_left_margin,
+        theme: &config.theme,
+    });
     let inner_width = margins.inner_width(config.width);
     let inner_height = margins.inner_height(config.height);
 
@@ -1549,7 +1574,7 @@ fn render_combo(
         display_label_overrides: None,
         range: (0.0, inner_width),
         y_position: margins.top + inner_height,
-        available_width: inner_width,
+        available_width: label_width,
         x_format: x_format.as_deref(),
         chart_height: Some(inner_height),
         grid: &grid,

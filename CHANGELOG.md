@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`chartml-chart-cartesian`**: the first rotated labels of an x axis are no
+  longer cut off at the chart's left edge. When they would be, the left margin
+  is widened to hold them and the plot is narrower by that much, but never by
+  more than a quarter of its width: past that, a long label is still cut, later
+  than before. Charts whose labels were already whole draw as before.
+
 ## [6.2.0] - 2026-12-26
 
 ### Added
