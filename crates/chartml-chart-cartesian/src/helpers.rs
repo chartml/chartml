@@ -412,14 +412,23 @@ fn rotated_label_max_length(
     by_left.min(by_bottom).max(0.0)
 }
 
+/// How x labels are measured when choosing their angle and which to show.
+fn x_label_config(theme: &Theme) -> LabelStrategyConfig {
+    LabelStrategyConfig {
+        text_metrics: TextMetrics::from_theme_axis_label(theme),
+        ..LabelStrategyConfig::default()
+    }
+}
+
+/// Whether the rotated label at `index` is drawn.
+fn rotated_label_is_shown(index: usize, skip_factor: Option<usize>) -> bool {
+    skip_factor.is_none_or(|factor| index.is_multiple_of(factor))
+}
+
 /// The room to keep below the x axis for labels that will be rotated in a plot
 /// `plot_width` wide; zero when they will not be.
 pub(crate) fn rotated_label_margin(labels: &[String], plot_width: f64, theme: &Theme) -> f64 {
-    let config = LabelStrategyConfig {
-        text_metrics: TextMetrics::from_theme_axis_label(theme),
-        ..LabelStrategyConfig::default()
-    };
-    match LabelStrategy::determine(labels, plot_width, &config) {
+    match LabelStrategy::determine(labels, plot_width, &x_label_config(theme)) {
         LabelStrategy::Rotated { margin, .. } => margin,
         _ => 0.0,
     }
@@ -449,8 +458,8 @@ pub(crate) struct RotatedLabels<'a> {
 /// angle.
 pub(crate) fn make_room_for_rotated_labels(margins: &mut Margins, axis: &RotatedLabels) -> f64 {
     let plot_width = margins.inner_width(axis.chart_width);
-    let metrics = TextMetrics::from_theme_axis_label(axis.theme);
-    let config = LabelStrategyConfig { text_metrics: metrics.clone(), ..LabelStrategyConfig::default() };
+    let config = x_label_config(axis.theme);
+    let metrics = config.text_metrics.clone();
     let LabelStrategy::Rotated { skip_factor, .. } =
         LabelStrategy::determine(axis.labels, plot_width, &config)
     else {
@@ -465,7 +474,7 @@ pub(crate) fn make_room_for_rotated_labels(margins: &mut Margins, axis: &Rotated
         .iter()
         .zip(axis.labels)
         .enumerate()
-        .filter(|(i, _)| skip_factor.is_none_or(|factor| i % factor == 0))
+        .filter(|(i, _)| rotated_label_is_shown(*i, skip_factor))
         .filter_map(|(_, (category, label))| {
             let share = band.map(category)? + band.bandwidth() / 2.0;
             let length = measure_text(label, &metrics).min(longest);
@@ -484,6 +493,7 @@ pub(crate) fn make_room_for_rotated_labels(margins: &mut Margins, axis: &Rotated
 
 /// The most of the plot width the left margin takes to hold rotated labels.
 const MOST_OF_PLOT_GIVEN_TO_LABELS: f64 = 0.25;
+
 /// Gap between the x axis line and a rotated label's anchor.
 const ROTATED_LABEL_OFFSET: f64 = 10.0;
 /// Space kept between a rotated label and the SVG's edge.
@@ -531,10 +541,7 @@ pub fn generate_x_axis_with_display(
     // Step 2: Determine label strategy — measured under the theme's axis
     // label metrics so rotation, skip factors, and truncation all see the
     // actual rendered width of the tick text.
-    let label_config = LabelStrategyConfig {
-        text_metrics: TextMetrics::from_theme_axis_label(theme),
-        ..LabelStrategyConfig::default()
-    };
+    let label_config = x_label_config(theme);
     let strategy = LabelStrategy::determine(&display_labels, available_width, &label_config);
 
     let mut elements = Vec::new();
@@ -622,11 +629,7 @@ pub fn generate_x_axis_with_display(
                     stroke_dasharray: None, opacity: None, class: "tick".to_string(),
                 });
                 // Label -- skip if skip_factor says so
-                let should_show = match skip_factor {
-                    Some(factor) => i % factor == 0,
-                    None => true,
-                };
-                if should_show {
+                if rotated_label_is_shown(i, *skip_factor) {
                     // A rotated label runs from its anchor down and to the
                     // left. It keeps its full text while that fits inside the
                     // SVG; a longer one is cut with an ellipsis (the full text
