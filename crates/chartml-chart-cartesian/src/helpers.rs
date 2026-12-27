@@ -412,6 +412,19 @@ fn rotated_label_max_length(
     by_left.min(by_bottom).max(0.0)
 }
 
+/// The room to keep below the x axis for labels that will be rotated in a plot
+/// `plot_width` wide; zero when they will not be.
+pub(crate) fn rotated_label_margin(labels: &[String], plot_width: f64, theme: &Theme) -> f64 {
+    let config = LabelStrategyConfig {
+        text_metrics: TextMetrics::from_theme_axis_label(theme),
+        ..LabelStrategyConfig::default()
+    };
+    match LabelStrategy::determine(labels, plot_width, &config) {
+        LabelStrategy::Rotated { margin, .. } => margin,
+        _ => 0.0,
+    }
+}
+
 /// What [`make_room_for_rotated_labels`] needs to know about an x axis.
 pub(crate) struct RotatedLabels<'a> {
     pub chart_width: f64,

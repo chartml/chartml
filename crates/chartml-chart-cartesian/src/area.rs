@@ -8,7 +8,7 @@ use chartml_core::plugin::ChartConfig;
 use chartml_core::scales::{ScaleBand, ScaleLinear};
 use chartml_core::shapes::AreaGenerator;
 
-use chartml_core::layout::labels::{LabelStrategy, LabelStrategyConfig, TextMetrics};
+use chartml_core::layout::labels::TextMetrics;
 
 
 use crate::helpers::{make_room_for_rotated_labels, RotatedLabels, cartesian_grid, emit_zero_line_if_crosses, generate_annotations, generate_x_axis, generate_y_axis_numeric, get_color_field, LegendMark, get_field_name, get_x_format, get_y_format, offset_element};
@@ -38,14 +38,7 @@ pub fn render_area(data: &DataTable, config: &ChartConfig) -> Result<ChartElemen
     let estimated_width = config.width - 80.0;
     let x_format = get_x_format(config);
     let formatted_for_strategy = crate::helpers::format_display_labels(&categories, x_format.as_deref());
-    let x_strategy = LabelStrategy::determine(&formatted_for_strategy, estimated_width, &LabelStrategyConfig {
-        text_metrics: TextMetrics::from_theme_axis_label(&config.theme),
-        ..LabelStrategyConfig::default()
-    });
-    let x_extra_margin = match &x_strategy {
-        LabelStrategy::Rotated { margin, .. } => *margin,
-        _ => 0.0,
-    };
+    let x_extra_margin = crate::helpers::rotated_label_margin(&formatted_for_strategy, estimated_width, &config.theme);
 
     // Step 1b: Pre-compute domain for left margin estimation (matches JS two-pass approach).
     let prelim_values: Vec<f64> = (0..data.num_rows()).filter_map(|i| data.get_f64(i, &value_field)).collect();

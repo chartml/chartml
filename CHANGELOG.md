@@ -14,6 +14,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is widened to hold them and the plot is narrower by that much, but never by
   more than a quarter of its width: past that, a long label is still cut, later
   than before. Charts whose labels were already whole draw as before.
+- **`chartml-chart-cartesian`**: a combined chart with rotated x labels now
+  keeps the room below the axis that bar, line and area charts keep, so its
+  labels are no longer cut to a few letters. Its plot is shorter by that much,
+  but never by more than a quarter: in a short chart the labels are cut to the
+  room that leaves. With unrotated labels it draws as before.
 
 ## [6.2.0] - 2026-12-26
 

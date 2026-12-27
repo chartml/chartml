@@ -3,6 +3,8 @@
 
 use chartml_chart_cartesian::CartesianRenderer;
 use chartml_core::element::{ChartElement, Transform};
+use chartml_core::layout::labels::{measure_text, TextMetrics};
+use chartml_core::theme::Theme;
 use chartml_core::ChartML;
 
 /// Spec for one of the four renderers that rotate labels.
@@ -50,19 +52,6 @@ fn labels_of(element: &ChartElement) -> Vec<String> {
     labels
 }
 
-/// Whether no label is cut shorter for being near the left edge. A combined
-/// chart reserves no room below the axis for long labels, so it cuts them all
-/// alike; the other kinds draw each one whole.
-fn none_cut_by_the_left_edge(kind: &str, drawn: &[String], names: &[String]) -> bool {
-    match kind {
-        "combo" => {
-            drawn.len() == names.len()
-                && drawn.iter().all(|label| label.chars().count() == drawn[drawn.len() - 1].chars().count())
-        }
-        _ => drawn == names,
-    }
-}
-
 fn names(count: usize) -> Vec<String> {
     (0..count).map(|i| format!("Product line item {i:02}")).collect()
 }
@@ -73,7 +62,7 @@ fn the_leftmost_rotated_labels_are_whole() {
     for kind in KINDS {
         for width in [400.0, 1190.0] {
             let drawn = labels_of(&draw(&spec(kind, &names, 400.0), width));
-            assert!(none_cut_by_the_left_edge(kind, &drawn, &names), "{kind} at {width}: {drawn:?}");
+            assert_eq!(drawn, names, "{kind} at {width}");
         }
     }
 }
@@ -87,7 +76,96 @@ fn a_narrower_plot_does_not_change_which_labels_show() {
     for kind in KINDS {
         for width in [360.0, 370.0, 380.0] {
             let drawn = labels_of(&draw(&spec(kind, &names, 400.0), width));
-            assert!(none_cut_by_the_left_edge(kind, &drawn, &names), "{kind} at {width}: {drawn:?}");
+            assert_eq!(drawn, names, "{kind} at {width}");
+        }
+    }
+}
+
+/// Every element of the drawing, outermost first.
+fn walk<'a>(element: &'a ChartElement, into: &mut Vec<&'a ChartElement>) {
+    into.push(element);
+    if let ChartElement::Svg { children, .. }
+    | ChartElement::Group { children, .. } = element
+    {
+        children.iter().for_each(|child| walk(child, into))
+    }
+}
+
+/// The height of the plot, read from the upright axis line.
+fn plot_height(element: &ChartElement) -> f64 {
+    let mut all = Vec::new();
+    walk(element, &mut all);
+    all.iter()
+        .find_map(|e| match e {
+            ChartElement::Line { x1, x2, y1, y2, class, .. } if class == "axis-line" && x1 == x2 => {
+                Some((y2 - y1).abs())
+            }
+            _ => None,
+        })
+        .expect("a y axis")
+}
+
+/// How far down the lowest rotated label reaches, and where the legend starts.
+fn labels_bottom_and_legend_top(element: &ChartElement) -> (f64, f64) {
+    let metrics = TextMetrics::from_theme_axis_label(&Theme::default());
+    let mut all = Vec::new();
+    walk(element, &mut all);
+    let bottom = all
+        .iter()
+        .filter_map(|e| match e {
+            ChartElement::Text { content, y, transform: Some(Transform::Rotate(..)), .. } => {
+                Some(y + measure_text(content, &metrics) * std::f64::consts::FRAC_1_SQRT_2)
+            }
+            _ => None,
+        })
+        .fold(0.0_f64, f64::max);
+    let legend = all
+        .iter()
+        .filter_map(|e| match e {
+            ChartElement::Rect { y, class, .. } if class.contains("legend-symbol") => Some(*y),
+            _ => None,
+        })
+        .fold(f64::INFINITY, f64::min);
+    (bottom, legend)
+}
+
+fn second_axis(labels: &[String], height: f64) -> String {
+    spec("combo", labels, height).replace("{field: b, mark: line}", "{field: b, mark: line, axis: right}")
+}
+
+/// At 400px there is room for the labels whole.
+#[test]
+fn a_tall_combined_chart_holds_its_rotated_labels() {
+    let names = names(12);
+    for width in [400.0, 1190.0] {
+        for yaml in [spec("combo", &names, 400.0), second_axis(&names, 400.0)] {
+            let drawn = draw(&yaml, width);
+            assert_eq!(labels_of(&drawn), names, "at {width}");
+            let (bottom, legend) = labels_bottom_and_legend_top(&drawn);
+            assert!(bottom < legend, "labels reach {bottom}, legend starts at {legend}");
+        }
+    }
+}
+
+/// At 150px the labels get a quarter of the plot, so they are longer than with
+/// no room of their own, still cut, and clear of the legend.
+#[test]
+fn a_short_combined_chart_keeps_three_quarters_of_its_plot() {
+    let names = names(12);
+    // Short labels stay level and take no extra room.
+    let level: Vec<String> = ["A", "B", "C", "D"].map(String::from).to_vec();
+    for width in [400.0, 1190.0] {
+        for (yaml, without) in [
+            (spec("combo", &names, 150.0), spec("combo", &level, 150.0)),
+            (second_axis(&names, 150.0), second_axis(&level, 150.0)),
+        ] {
+            let drawn = draw(&yaml, width);
+            let (plot, whole) = (plot_height(&drawn), plot_height(&draw(&without, width)));
+            assert!(plot >= whole * 0.75 - 1e-6, "plot {plot} of {whole} at {width}");
+            let shortest = labels_of(&drawn).iter().map(|l| l.chars().count()).min().unwrap_or(0);
+            assert!(shortest > "Prod…".chars().count(), "labels of {shortest} at {width}");
+            let (bottom, legend) = labels_bottom_and_legend_top(&drawn);
+            assert!(bottom < legend, "labels reach {bottom}, legend starts at {legend}");
         }
     }
 }

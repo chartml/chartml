@@ -7,7 +7,7 @@ use chartml_core::layout::adaptive_tick_count;
 use chartml_core::scales::{ScaleBand, ScaleLinear};
 use chartml_core::shapes::LineGenerator;
 
-use chartml_core::layout::labels::{LabelStrategy, LabelStrategyConfig, TextMetrics};
+use chartml_core::layout::labels::TextMetrics;
 use chartml_core::layout::legend::{LegendBlock, LegendConfig};
 
 
@@ -53,14 +53,7 @@ pub fn render_line(data: &DataTable, config: &ChartConfig) -> Result<ChartElemen
     let estimated_width = config.width - 80.0;
     let x_format = get_x_format(config);
     let formatted_for_strategy = crate::helpers::format_display_labels(&categories, x_format.as_deref());
-    let x_strategy = LabelStrategy::determine(&formatted_for_strategy, estimated_width, &LabelStrategyConfig {
-        text_metrics: TextMetrics::from_theme_axis_label(&config.theme),
-        ..LabelStrategyConfig::default()
-    });
-    let x_extra_margin = match &x_strategy {
-        LabelStrategy::Rotated { margin, .. } => *margin,
-        _ => 0.0,
-    };
+    let x_extra_margin = crate::helpers::rotated_label_margin(&formatted_for_strategy, estimated_width, &config.theme);
 
     // Detect dual-axis: check if any multi-field spec has axis: "right"
     let has_right = is_multi_field && multi_fields.iter().any(|f| f.axis.as_deref() == Some("right"));

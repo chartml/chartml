@@ -8,7 +8,7 @@ use chartml_core::scales::{ScaleBand, ScaleLinear};
 use chartml_core::layout::adaptive_tick_count;
 use chartml_core::spec::{ChartMode, Orientation};
 
-use chartml_core::layout::labels::{LabelStrategy, LabelStrategyConfig, TextMetrics, measure_text};
+use chartml_core::layout::labels::{TextMetrics, measure_text};
 
 use chartml_core::layout::legend::{LegendBlock, LegendConfig, LegendMark};
 
@@ -526,15 +526,7 @@ pub fn render_bar(data: &DataTable, config: &ChartConfig) -> Result<ChartElement
     let formatted_for_strategy = crate::helpers::format_display_labels(raw_for_strategy, x_format.as_deref());
     let x_extra_margin = if !is_horizontal {
         let estimated_width = config.width - 80.0;
-        let label_strategy_config = LabelStrategyConfig {
-            text_metrics: TextMetrics::from_theme_axis_label(&config.theme),
-            ..LabelStrategyConfig::default()
-        };
-        let x_strategy = LabelStrategy::determine(&formatted_for_strategy, estimated_width, &label_strategy_config);
-        match &x_strategy {
-            LabelStrategy::Rotated { margin, .. } => *margin,
-            _ => 0.0,
-        }
+        crate::helpers::rotated_label_margin(&formatted_for_strategy, estimated_width, &config.theme)
     } else {
         0.0
     };
@@ -1419,6 +1411,9 @@ fn combo_legend_entries(
     entries
 }
 
+/// The most of a combined chart's plot height given to rotated labels.
+const MOST_OF_PLOT_GIVEN_TO_COMBO_LABELS: f64 = 0.25;
+
 fn render_combo(
     data: &DataTable,
     config: &ChartConfig,
@@ -1539,12 +1534,20 @@ fn render_combo(
     };
     let legend_reserve = legend.as_ref().map(|l| l.reserve()).unwrap_or_default();
     legend_reserve.apply_to(&mut margin_config);
+    // Room below the axis for rotated labels, decided for the plot width the
+    // side margins leave. It takes at most a quarter of the plot height the
+    // chart has without it; labels that do not fit are cut to the room.
+    let display = crate::helpers::format_display_labels(&categories, x_format.as_deref());
+    let unrotated = calculate_margins(&margin_config);
+    let wanted = crate::helpers::rotated_label_margin(&display, unrotated.inner_width(config.width), &config.theme);
+    margin_config.x_label_strategy_margin =
+        wanted.min(unrotated.inner_height(config.height) * MOST_OF_PLOT_GIVEN_TO_COMBO_LABELS);
     let mut margins = calculate_margins(&margin_config);
     let margin_bottom = margins.bottom - margin_config.bottom_legend_extent();
     let label_width = make_room_for_rotated_labels(&mut margins, &RotatedLabels {
         chart_width: config.width,
         categories: &categories,
-        labels: &crate::helpers::format_display_labels(&categories, x_format.as_deref()),
+        labels: &display,
         margin_bottom,
         has_axis_title: has_x_axis_label,
         max_left_margin: margin_config.max_left_margin,
