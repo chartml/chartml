@@ -4,7 +4,10 @@ use chartml_core::data::DataTable;
 use chartml_core::element::*;
 use chartml_core::error::ChartError;
 use chartml_core::format::NumberFormatter;
+use chartml_core::layout::labels::{truncate_label_with_metrics, TextMetrics};
+use chartml_core::no_data;
 use chartml_core::spec::VisualizeSpec;
+use chartml_core::theme::Theme;
 
 /// Cards shorter than this render the compact layout (CHA-14).
 ///
@@ -100,11 +103,8 @@ impl ChartRenderer for MetricRenderer {
     }
 
     fn render(&self, data: &DataTable, config: &ChartConfig) -> Result<ChartElement, ChartError> {
-        let viz = &config.visualize;
-        let layout = Layout::for_height(config.height);
-
         // Get the value field name
-        let value_field = viz.value.as_ref()
+        let value_field = config.visualize.value.as_ref()
             .ok_or_else(|| ChartError::MissingField("visualize.value".into()))?;
 
         // Check for empty data
@@ -112,185 +112,277 @@ impl ChartRenderer for MetricRenderer {
             return Err(ChartError::DataError("No data for metric chart".into()));
         }
 
-        // Extract the value from the first row. A null/missing value is not an
-        // error — the card renders "—" (U+2014) instead of a number, and trend
-        // calculation is skipped because there is no numeric base to compare.
-        let raw_value = data.get_f64(0, value_field);
-
-        // Format the value
-        let formatted_value = match raw_value {
-            None => "\u{2014}".to_string(),
-            Some(n) => {
-                if let Some(fmt_str) = &viz.format {
-                    NumberFormatter::new(fmt_str).format(n)
-                } else {
-                    format!("{}", n)
-                }
-            }
-        };
-
-        // The in-card label: `visualize.label`; else, with a title, the title
-        // only when the host shows the card without a heading of its own (so
-        // the title appears exactly once, never twice); else, with no title
-        // at all, the value field's name so that a card always has a label.
-        // A host heading is drawn only for a non-blank title, so a blank
-        // title counts as none. A card whose heading carries the title keeps
-        // its label row, empty, so that its value lines up with the value of
-        // a labelled card beside it (CHA-11).
-        let title = config.title.as_deref().map(str::trim).filter(|t| !t.is_empty());
-        let (label, label_is_title) = match (&viz.label, title) {
-            (Some(label), _) => (label.clone(), false),
-            (None, Some(_)) if config.title_heading => (String::new(), false),
-            (None, Some(title)) => (title.to_string(), true),
-            (None, None) => (value_field.clone(), false),
-        };
-
-        // Build the metric card using Div/Span elements
-        let mut card_children: Vec<ChartElement> = Vec::new();
-
-        // Label
-        let mut label_style = HashMap::from([
-                ("font-size".to_string(), format!("{}px", layout.label_font_px)),
-                ("color".to_string(), format!("var(--chartml-text-secondary, {})", config.theme.text_secondary)),
-                ("grid-row".to_string(), "label".to_string()),
-                ("grid-column".to_string(), "1".to_string()),
-                // `justify-items: center` makes every child fit-content sized, and
-                // fit-content has a min-content floor — a label with no break
-                // opportunity (the auto-derived field name below is snake_case)
-                // would otherwise grow its own box past the column and bleed
-                // outside the card, since `overflow: hidden` clips the span's
-                // contents, not the span's overflow of its grid area.
-                ("max-width".to_string(), "100%".to_string()),
-                ("display".to_string(), "-webkit-box".to_string()),
-                ("-webkit-box-orient".to_string(), "vertical".to_string()),
-                ("-webkit-line-clamp".to_string(), layout.label_clamp_lines.to_string()),
-                ("overflow".to_string(), "hidden".to_string()),
-                ("text-align".to_string(), "center".to_string()),
-            ]);
-        if let Some(line_px) = layout.label_line_px {
-            label_style.insert("line-height".to_string(), format!("{line_px}px"));
-        }
-        // A label that shows the title takes the title font's family, weight
-        // and colour where the theme or the chart's style sets them. Its size
-        // stays the card's own, which is fitted to the card.
-        if label_is_title {
-            let default_theme = chartml_core::theme::Theme::default();
-            if config.theme.title_font_family != default_theme.title_font_family {
-                label_style.insert("font-family".to_string(), config.theme.title_font_family.clone());
-            }
-            if config.theme.title_font_weight != default_theme.title_font_weight {
-                label_style.insert("font-weight".to_string(), config.theme.title_font_weight.to_string());
-            }
-            if let Some(color) = &config.theme.title_color {
-                label_style.insert("color".to_string(), color.clone());
-            }
-        }
-        card_children.push(ChartElement::Span {
-            class: "chartml-metric-label".to_string(),
-            style: label_style,
-            content: label,
-        });
-
-        // Value
-        let mut value_style = HashMap::from([
-                ("font-size".to_string(), format!("{}px", layout.value_font_px)),
-                ("font-weight".to_string(), "bold".to_string()),
-                ("color".to_string(), format!("var(--chartml-text, {})", config.theme.text)),
-                ("grid-row".to_string(), "value".to_string()),
-                ("grid-column".to_string(), "1".to_string()),
-                // Same fit-content exposure as the label — and the value has no
-                // `overflow: hidden` to fall back on.
-                ("max-width".to_string(), "100%".to_string()),
-                ("align-self".to_string(), "center".to_string()),
-                ("text-align".to_string(), "center".to_string()),
-            ]);
-        if let Some(line_px) = layout.value_line_px {
-            value_style.insert("line-height".to_string(), format!("{line_px}px"));
-        }
-        card_children.push(ChartElement::Span {
-            class: "chartml-metric-value".to_string(),
-            style: value_style,
-            content: formatted_value,
-        });
-
-        // Comparison/trend (if compareWith is specified). Trend is only meaningful
-        // when the primary value is numeric — skip entirely when null.
-        if let (Some(raw_value), Some(compare_field)) = (raw_value, &viz.compare_with) {
-            if let Some(compare_value) = data.get_f64(0, compare_field) {
-                let change = raw_value - compare_value;
-                let pct_change = if compare_value != 0.0 {
-                    (change / compare_value) * 100.0
-                } else {
-                    0.0
-                };
-
-                let invert = viz.invert_trend.unwrap_or(false);
-                let is_positive = if invert { change < 0.0 } else { change > 0.0 };
-                let trend_color = if change == 0.0 {
-                    format!("var(--chartml-text-secondary, {})", config.theme.text_secondary)
-                } else if is_positive {
-                    "#34a853".to_string() // green
-                } else {
-                    "#dc3545".to_string() // red
-                };
-
-                let arrow = if change > 0.0 { "↑" } else if change < 0.0 { "↓" } else { "→" };
-                let trend_text = format!("{} {:.1}%", arrow, pct_change.abs());
-
-                card_children.push(ChartElement::Span {
-                    class: "chartml-metric-trend".to_string(),
-                    style: HashMap::from([
-                        ("font-size".to_string(), format!("{}px", layout.trend_font_px)),
-                        ("color".to_string(), trend_color),
-                        ("grid-row".to_string(), "trend".to_string()),
-                        ("grid-column".to_string(), "1".to_string()),
-                        ("max-width".to_string(), "100%".to_string()),
-                        // Pin the line box to a fixed px height so the trend row
-                        // reserved on the card (`Layout::trend_row_px`) is
-                        // exactly the height this span occupies. Without it the
-                        // line box is font-dependent and the reservation would
-                        // only approximately match the rendered trend.
-                        ("line-height".to_string(), format!("{}px", layout.trend_row_px)),
-                        ("align-self".to_string(), "end".to_string()),
-                        ("text-align".to_string(), "center".to_string()),
-                    ]),
-                    content: trend_text,
-                });
-            }
+        if !data.has_value(0, value_field) {
+            return Ok(empty_card(config, value_field));
         }
 
-        // The card is a single-column grid. The explicit column plus
-        // `justify-items: center` is what actually centres the children in the
-        // card — without it the children auto-place into implicit columns that
-        // are packed at the start of the card, which reads as left-aligned no
-        // matter how much `text-align: center` the spans carry.
-        //
-        // The trend gets its own row rather than sharing the value cell, so the
-        // two can never vertically overlap on a short card. That row is
-        // *reserved* — `minmax(trend_row_px, max-content)`, mirroring the
-        // label row's `minmax(2.5em, max-content)` idiom — rather than `auto`.
-        // An `auto` row collapses to zero when no trend is rendered, and the
-        // `1fr` value track absorbs the difference, which would move the big
-        // number's centre depending on whether a sibling card happens to have a
-        // comparison. Reserving it keeps every card's value band in the same
-        // place, which is the KYO-131 promise.
-        Ok(ChartElement::Div {
-            class: "chartml-metric-card".to_string(),
-            style: HashMap::from([
-                ("display".to_string(), "grid".to_string()),
-                ("grid-template-rows".to_string(), layout.row_template()),
-                ("grid-template-columns".to_string(), "minmax(0, 1fr)".to_string()),
-                ("justify-items".to_string(), "center".to_string()),
-                ("padding".to_string(), format!("{}px", layout.padding_px)),
-                ("height".to_string(), "100%".to_string()),
-                ("box-sizing".to_string(), "border-box".to_string()),
-            ]),
-            children: card_children,
-        })
+        Ok(card(data, config, value_field))
+    }
+
+    /// A card with no value in its first row keeps its label and says so where
+    /// the number would be.
+    fn nothing_to_show(&self, data: &DataTable, config: &ChartConfig) -> Option<ChartElement> {
+        let value_field = config.visualize.value.as_ref()?;
+        (!data.has_value(0, value_field)).then(|| empty_card(config, value_field))
     }
 
     fn default_dimensions(&self, _spec: &VisualizeSpec) -> Option<Dimensions> {
         Some(Dimensions::new(150.0)) // Metric cards are shorter
+    }
+}
+
+/// The in-card label: `visualize.label`; else, with a title, the title
+/// only when the host shows the card without a heading of its own (so
+/// the title appears exactly once, never twice); else, with no title
+/// at all, the value field's name so that a card always has a label.
+/// A host heading is drawn only for a non-blank title, so a blank
+/// title counts as none. A card whose heading carries the title keeps
+/// its label row, empty, so that its value lines up with the value of
+/// a labelled card beside it (CHA-11).
+fn card_label(config: &ChartConfig, value_field: &str) -> (String, bool) {
+    let title = config.title.as_deref().map(str::trim).filter(|t| !t.is_empty());
+    match (&config.visualize.label, title) {
+        (Some(label), _) => (label.clone(), false),
+        (None, Some(_)) if config.title_heading => (String::new(), false),
+        (None, Some(title)) => (title.to_string(), true),
+        (None, None) => (value_field.to_string(), false),
+    }
+}
+
+/// The title font's family, weight and colour, each where the theme or the
+/// chart's style sets it, for a label that shows the title.
+struct TitleStyle {
+    family: Option<String>,
+    weight: Option<String>,
+    color: Option<String>,
+}
+
+fn title_style(theme: &Theme) -> TitleStyle {
+    let default = Theme::default();
+    TitleStyle {
+        family: (theme.title_font_family != default.title_font_family)
+            .then(|| theme.title_font_family.clone()),
+        weight: (theme.title_font_weight != default.title_font_weight)
+            .then(|| theme.title_font_weight.to_string()),
+        color: theme.title_color.clone(),
+    }
+}
+
+/// The card of a metric with no value: its label, and "No data" where the
+/// number would be. A missing value is not an error, and there is nothing to
+/// compare, so it has no trend. It is drawn as SVG, which a picture renderer
+/// paints and HTML it does not.
+fn empty_card(config: &ChartConfig, value_field: &str) -> ChartElement {
+    let mut card = no_data::element(config);
+    let (label, label_is_title) = card_label(config, value_field);
+    if label.is_empty() {
+        return card;
+    }
+    let layout = Layout::for_height(config.height);
+    let theme = &config.theme;
+    let mut font_family = theme.label_font_family.clone();
+    let mut font_weight = None;
+    let mut fill = theme.text_secondary.clone();
+    let mut class = "chartml-metric-label".to_string();
+    // As on the card with a value, a label that shows the title takes the
+    // title's family, weight and colour where they are set.
+    if label_is_title {
+        let style = title_style(theme);
+        if let Some(family) = style.family {
+            font_family = family;
+        }
+        font_weight = style.weight;
+        if let Some(color) = style.color {
+            fill = color;
+            class = format!("{class} explicit-paint");
+        }
+    }
+    let padding = f64::from(layout.padding_px);
+    let metrics = TextMetrics {
+        font_size_px: f64::from(layout.label_font_px),
+        ..TextMetrics::default()
+    };
+    if let ChartElement::Svg { children, .. } = &mut card {
+        children.insert(0, ChartElement::Text {
+            x: config.width / 2.0,
+            y: padding + metrics.font_size_px,
+            content: truncate_label_with_metrics(&label, config.width - 2.0 * padding, &metrics),
+            anchor: TextAnchor::Middle,
+            dominant_baseline: None,
+            transform: None,
+            font_family: Some(font_family),
+            font_size: Some(format!("{}px", layout.label_font_px)),
+            font_weight,
+            letter_spacing: None,
+            text_transform: None,
+            fill: Some(fill),
+            class,
+            data: None,
+        });
+    }
+    card
+}
+
+/// The metric card for the first row of `data`.
+fn card(data: &DataTable, config: &ChartConfig, value_field: &str) -> ChartElement {
+    let viz = &config.visualize;
+    let layout = Layout::for_height(config.height);
+
+    let raw_value = data.get_f64(0, value_field);
+
+    // Format the value
+    let formatted_value = match raw_value {
+        // A value that is not a number.
+        None => "\u{2014}".to_string(),
+        Some(n) => {
+            if let Some(fmt_str) = &viz.format {
+                NumberFormatter::new(fmt_str).format(n)
+            } else {
+                format!("{}", n)
+            }
+        }
+    };
+
+    let (label, label_is_title) = card_label(config, value_field);
+
+    // Build the metric card using Div/Span elements
+    let mut card_children: Vec<ChartElement> = Vec::new();
+
+    // Label
+    let mut label_style = HashMap::from([
+            ("font-size".to_string(), format!("{}px", layout.label_font_px)),
+            ("color".to_string(), format!("var(--chartml-text-secondary, {})", config.theme.text_secondary)),
+            ("grid-row".to_string(), "label".to_string()),
+            ("grid-column".to_string(), "1".to_string()),
+            // `justify-items: center` makes every child fit-content sized, and
+            // fit-content has a min-content floor — a label with no break
+            // opportunity (the auto-derived field name below is snake_case)
+            // would otherwise grow its own box past the column and bleed
+            // outside the card, since `overflow: hidden` clips the span's
+            // contents, not the span's overflow of its grid area.
+            ("max-width".to_string(), "100%".to_string()),
+            ("display".to_string(), "-webkit-box".to_string()),
+            ("-webkit-box-orient".to_string(), "vertical".to_string()),
+            ("-webkit-line-clamp".to_string(), layout.label_clamp_lines.to_string()),
+            ("overflow".to_string(), "hidden".to_string()),
+            ("text-align".to_string(), "center".to_string()),
+        ]);
+    if let Some(line_px) = layout.label_line_px {
+        label_style.insert("line-height".to_string(), format!("{line_px}px"));
+    }
+    // A label that shows the title takes the title font's family, weight
+    // and colour where the theme or the chart's style sets them. Its size
+    // stays the card's own, which is fitted to the card.
+    if label_is_title {
+        let style = title_style(&config.theme);
+        let overrides = [("font-family", style.family), ("font-weight", style.weight), ("color", style.color)];
+        for (property, value) in overrides {
+            if let Some(value) = value {
+                label_style.insert(property.to_string(), value);
+            }
+        }
+    }
+    card_children.push(ChartElement::Span {
+        class: "chartml-metric-label".to_string(),
+        style: label_style,
+        content: label,
+    });
+
+    // Value
+    let mut value_style = HashMap::from([
+            ("font-size".to_string(), format!("{}px", layout.value_font_px)),
+            ("font-weight".to_string(), "bold".to_string()),
+            ("color".to_string(), format!("var(--chartml-text, {})", config.theme.text)),
+            ("grid-row".to_string(), "value".to_string()),
+            ("grid-column".to_string(), "1".to_string()),
+            // Same fit-content exposure as the label — and the value has no
+            // `overflow: hidden` to fall back on.
+            ("max-width".to_string(), "100%".to_string()),
+            ("align-self".to_string(), "center".to_string()),
+            ("text-align".to_string(), "center".to_string()),
+        ]);
+    if let Some(line_px) = layout.value_line_px {
+        value_style.insert("line-height".to_string(), format!("{line_px}px"));
+    }
+    card_children.push(ChartElement::Span {
+        class: "chartml-metric-value".to_string(),
+        style: value_style,
+        content: formatted_value,
+    });
+
+    // Comparison/trend (if compareWith is specified). Trend is only meaningful
+    // when the primary value is numeric — skip entirely when null.
+    if let (Some(raw_value), Some(compare_field)) = (raw_value, &viz.compare_with) {
+        if let Some(compare_value) = data.get_f64(0, compare_field) {
+            let change = raw_value - compare_value;
+            let pct_change = if compare_value != 0.0 {
+                (change / compare_value) * 100.0
+            } else {
+                0.0
+            };
+
+            let invert = viz.invert_trend.unwrap_or(false);
+            let is_positive = if invert { change < 0.0 } else { change > 0.0 };
+            let trend_color = if change == 0.0 {
+                format!("var(--chartml-text-secondary, {})", config.theme.text_secondary)
+            } else if is_positive {
+                "#34a853".to_string() // green
+            } else {
+                "#dc3545".to_string() // red
+            };
+
+            let arrow = if change > 0.0 { "↑" } else if change < 0.0 { "↓" } else { "→" };
+            let trend_text = format!("{} {:.1}%", arrow, pct_change.abs());
+
+            card_children.push(ChartElement::Span {
+                class: "chartml-metric-trend".to_string(),
+                style: HashMap::from([
+                    ("font-size".to_string(), format!("{}px", layout.trend_font_px)),
+                    ("color".to_string(), trend_color),
+                    ("grid-row".to_string(), "trend".to_string()),
+                    ("grid-column".to_string(), "1".to_string()),
+                    ("max-width".to_string(), "100%".to_string()),
+                    // Pin the line box to a fixed px height so the trend row
+                    // reserved on the card (`Layout::trend_row_px`) is
+                    // exactly the height this span occupies. Without it the
+                    // line box is font-dependent and the reservation would
+                    // only approximately match the rendered trend.
+                    ("line-height".to_string(), format!("{}px", layout.trend_row_px)),
+                    ("align-self".to_string(), "end".to_string()),
+                    ("text-align".to_string(), "center".to_string()),
+                ]),
+                content: trend_text,
+            });
+        }
+    }
+
+    // The card is a single-column grid. The explicit column plus
+    // `justify-items: center` is what actually centres the children in the
+    // card — without it the children auto-place into implicit columns that
+    // are packed at the start of the card, which reads as left-aligned no
+    // matter how much `text-align: center` the spans carry.
+    //
+    // The trend gets its own row rather than sharing the value cell, so the
+    // two can never vertically overlap on a short card. That row is
+    // *reserved* — `minmax(trend_row_px, max-content)`, mirroring the
+    // label row's `minmax(2.5em, max-content)` idiom — rather than `auto`.
+    // An `auto` row collapses to zero when no trend is rendered, and the
+    // `1fr` value track absorbs the difference, which would move the big
+    // number's centre depending on whether a sibling card happens to have a
+    // comparison. Reserving it keeps every card's value band in the same
+    // place, which is the KYO-131 promise.
+    ChartElement::Div {
+        class: "chartml-metric-card".to_string(),
+        style: HashMap::from([
+            ("display".to_string(), "grid".to_string()),
+            ("grid-template-rows".to_string(), layout.row_template()),
+            ("grid-template-columns".to_string(), "minmax(0, 1fr)".to_string()),
+            ("justify-items".to_string(), "center".to_string()),
+            ("padding".to_string(), format!("{}px", layout.padding_px)),
+            ("height".to_string(), "100%".to_string()),
+            ("box-sizing".to_string(), "border-box".to_string()),
+        ]),
+        children: card_children,
     }
 }
 
@@ -569,8 +661,8 @@ mod tests {
     }
 
     #[test]
-    fn metric_null_value_renders_em_dash() {
-        // A null value (JSON null) must render "—" (U+2014) instead of an error.
+    fn metric_null_value_renders_no_data() {
+        // A null value (JSON null) says "No data" instead of an error.
         let rows: Vec<Row> = vec![
             [("current".to_string(), serde_json::Value::Null)].into_iter().collect(),
         ];
@@ -595,20 +687,23 @@ mod tests {
 
         let renderer = MetricRenderer::new();
         let element = renderer.render(&data, &config)
-            .expect("null value must not error — should render em dash");
+            .expect("null value must not error — should say No data");
 
-        // The value span (children[1]) must contain the em dash.
-        let children = match &element {
-            ChartElement::Div { children, .. } => children,
-            other => panic!("root must be Div, got {other:?}"),
+        assert_eq!(svg_texts(&element), ["Revenue", "No data"]);
+    }
+
+    /// The words of an SVG card, in order.
+    fn svg_texts(element: &ChartElement) -> Vec<&str> {
+        let ChartElement::Svg { children, .. } = element else {
+            panic!("root must be Svg, got {element:?}");
         };
-        let value_span = children.get(1).expect("missing value span");
-        match value_span {
-            ChartElement::Span { content, .. } => {
-                assert_eq!(content, "\u{2014}", "null value span must show em dash, got {content:?}");
-            }
-            other => panic!("value child must be Span, got {other:?}"),
-        }
+        children
+            .iter()
+            .filter_map(|child| match child {
+                ChartElement::Text { content, .. } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect()
     }
 
     #[test]
@@ -647,8 +742,7 @@ mod tests {
             .expect("null value must not error");
 
         // Only label + value spans — no trend span.
-        let span_count = count_elements(&element, &|e| matches!(e, ChartElement::Span { .. }));
-        assert_eq!(span_count, 2, "null primary value must produce only label + value spans, got {span_count}");
+        assert_eq!(svg_texts(&element), ["Revenue", "No data"], "no trend");
     }
 
     /// Split a `grid-template-*` value into its tokens, keeping bracketed line

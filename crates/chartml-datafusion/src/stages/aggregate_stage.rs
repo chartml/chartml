@@ -6,11 +6,14 @@
 //! aggregate query, ordering the result by that column, and then stripping
 //! it from the final output.
 
+use arrow::array::RecordBatch;
+use arrow::datatypes::SchemaRef;
 use chartml_core::error::ChartError;
 use chartml_core::spec::AggregateSpec;
 use datafusion::prelude::*;
 
 use crate::sql_builder;
+use crate::stages::collect_with_schema;
 use crate::statements::run_statement;
 
 /// Name of the synthetic row-number column injected for insertion-order
@@ -48,26 +51,9 @@ async fn register_numbered_source(
     let df = run_statement(ctx, &sql)
         .await
         .map_err(|e| ChartError::DataError(format!("Row-number SQL error: {}", e)))?;
-    let batches = df
-        .collect()
+    let (schema, batches) = collect_with_schema(df)
         .await
         .map_err(|e| ChartError::DataError(format!("Row-number collect error: {}", e)))?;
-
-    let schema = match batches.first() {
-        Some(b) => b.schema(),
-        None => {
-            // Source is empty — register an empty table and return.
-            let empty = arrow::datatypes::Schema::empty();
-            let mem = datafusion::datasource::MemTable::try_new(
-                std::sync::Arc::new(empty),
-                vec![vec![]],
-            )
-            .map_err(|e| ChartError::DataError(format!("MemTable error: {}", e)))?;
-            ctx.register_table(&numbered_name, std::sync::Arc::new(mem))
-                .map_err(|e| ChartError::DataError(format!("Register error: {}", e)))?;
-            return Ok(numbered_name);
-        }
-    };
 
     let mem = datafusion::datasource::MemTable::try_new(schema, vec![batches])
         .map_err(|e| ChartError::DataError(format!("MemTable error: {}", e)))?;
@@ -110,8 +96,8 @@ async fn execute_plain(
     output_table: &str,
 ) -> Result<String, ChartError> {
     let sql = sql_builder::build_aggregate_sql(current_table, spec);
-    let batches = run_sql(ctx, &sql).await?;
-    register_batches(ctx, output_table, batches).await
+    let (schema, batches) = run_sql(ctx, &sql).await?;
+    register_batches(ctx, output_table, schema, batches).await
 }
 
 /// Insertion-order-preserving path.
@@ -140,12 +126,12 @@ async fn execute_with_insertion_order(
     let order_expr = format!("\"{}\"", ROW_NUM_COL);
     let augmented_sql = inject_insertion_order(&base_sql, &select_expr, &order_expr);
 
-    let batches = run_sql(ctx, &augmented_sql).await?;
+    let (schema, batches) = run_sql(ctx, &augmented_sql).await?;
 
     // Step 4 — strip the __row_num__ column
-    let batches = strip_column(&batches, ROW_NUM_COL)?;
+    let (schema, batches) = strip_column(&schema, &batches, ROW_NUM_COL)?;
 
-    register_batches(ctx, output_table, batches).await
+    register_batches(ctx, output_table, schema, batches).await
 }
 
 /// Inject an insertion-order column into an aggregate SQL statement.
@@ -185,63 +171,55 @@ fn inject_insertion_order(sql: &str, order_alias: &str, order_expr: &str) -> Str
     result
 }
 
-/// Execute a SQL statement and return the collected record batches.
+/// Execute a SQL statement and return its schema and record batches.
 async fn run_sql(
     ctx: &SessionContext,
     sql: &str,
-) -> Result<Vec<arrow::array::RecordBatch>, ChartError> {
+) -> Result<(SchemaRef, Vec<RecordBatch>), ChartError> {
     let df = run_statement(ctx, sql)
         .await
         .map_err(|e| ChartError::DataError(format!("Aggregate stage SQL error: {}", e)))?;
-    df.collect()
+    collect_with_schema(df)
         .await
         .map_err(|e| ChartError::DataError(format!("Aggregate stage collect error: {}", e)))
 }
 
-/// Remove a column by name from every batch.
+/// Remove a column by name from the schema and every batch.
 fn strip_column(
-    batches: &[arrow::array::RecordBatch],
+    schema: &SchemaRef,
+    batches: &[RecordBatch],
     col_name: &str,
-) -> Result<Vec<arrow::array::RecordBatch>, ChartError> {
-    batches
+) -> Result<(SchemaRef, Vec<RecordBatch>), ChartError> {
+    let idx = schema.index_of(col_name).map_err(|e| {
+        ChartError::DataError(format!(
+            "Cannot find column '{}' to strip: {}",
+            col_name, e
+        ))
+    })?;
+    let mut fields = schema.fields().to_vec();
+    fields.remove(idx);
+    let schema = std::sync::Arc::new(arrow::datatypes::Schema::new_with_metadata(
+        fields,
+        schema.metadata().clone(),
+    ));
+    let batches = batches
         .iter()
         .map(|batch| {
-            let schema = batch.schema();
-            let idx = schema.index_of(col_name).map_err(|e| {
-                ChartError::DataError(format!(
-                    "Cannot find column '{}' to strip: {}",
-                    col_name, e
-                ))
-            })?;
             let mut batch = batch.clone();
             batch.remove_column(idx);
-            Ok(batch)
+            batch
         })
-        .collect()
+        .collect();
+    Ok((schema, batches))
 }
 
 /// Register record batches as a named in-memory table.
 async fn register_batches(
     ctx: &SessionContext,
     table_name: &str,
-    batches: Vec<arrow::array::RecordBatch>,
+    schema: SchemaRef,
+    batches: Vec<RecordBatch>,
 ) -> Result<String, ChartError> {
-    let schema = if let Some(first) = batches.first() {
-        first.schema()
-    } else {
-        let empty_schema = arrow::datatypes::Schema::empty();
-        let mem_table = datafusion::datasource::MemTable::try_new(
-            std::sync::Arc::new(empty_schema),
-            vec![vec![]],
-        )
-        .map_err(|e| ChartError::DataError(format!("Aggregate stage MemTable error: {}", e)))?;
-        ctx.register_table(table_name, std::sync::Arc::new(mem_table))
-            .map_err(|e| {
-                ChartError::DataError(format!("Aggregate stage register error: {}", e))
-            })?;
-        return Ok(table_name.to_string());
-    };
-
     let mem_table = datafusion::datasource::MemTable::try_new(schema, vec![batches])
         .map_err(|e| ChartError::DataError(format!("Aggregate stage MemTable error: {}", e)))?;
 

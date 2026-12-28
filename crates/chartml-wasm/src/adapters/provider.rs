@@ -91,7 +91,7 @@ impl FetchRequestDto {
                 mcp: req.spec.mcp.as_deref().map(str::to_string),
                 tool: req.spec.tool.as_deref().map(str::to_string),
                 arguments: req.spec.arguments.clone(),
-                result: req.spec.result.clone(),
+                result: req.spec.result.as_deref().cloned(),
                 cache_ttl: req.spec.cache.as_ref().and_then(|c| c.ttl.clone()),
                 cache_auto_refresh: req
                     .spec

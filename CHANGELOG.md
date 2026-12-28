@@ -7,6 +7,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- A chart with nothing to show draws a plain "No data" at its usual size, under
+  its title, instead of an error or an empty frame. It takes the theme's
+  secondary text colour and has the class `chartml-no-data`. When there is
+  nothing to show and the data's columns are known, a column that `visualize`
+  names and the data does not have is an error, including one that is ignored
+  while there is data (`compareWith`, `marks`). Data with no rows and no known
+  columns cannot be checked.
+- **`data.columns`** on inline, `url` and `mcp` sources and on `type: source`
+  components names a source's columns and their types. An older release refuses
+  it on a data descriptor and ignores it on a source component.
+- **`chartml-core`**: `ChartRenderer::nothing_to_show` (with a default),
+  `ChartML::nothing_to_show`, the `no_data` module (`check_columns`, `element`,
+  `unplottable`, `Plotted`, `NO_DATA_TEXT`, `NO_DATA_CLASS`),
+  `DataTable::has_value`, `data::apply_declared_columns`, and
+  `spec::ColumnType` and `spec::DeclaredColumns`.
+
+### Changed
+
+- **Rust callers of `chartml-core` must change the following**; YAML is read and
+  written as before.
+  - `InlineData` has a new public field, `columns`. Add `..Default::default()`
+    to struct literals.
+  - `SourceSpec` has a new public field, `columns`. Add `columns: None` to
+    struct literals.
+  - `InlineData::result` is now `Option<Box<ResultSpec>>`. Write
+    `result: Some(Box::new(spec))`, and take the value out with
+    `result.map(|boxed| *boxed)`. Read it with `as_deref()`
+    to get `Option<&ResultSpec>`, or `as_deref().cloned()` for an owned copy.
+
+- A metric card with an empty value shows "No data" instead of "—".
+
+### Fixed
+
+- A SQL, aggregate or forecast step whose result has no rows now succeeds and
+  keeps its columns, instead of failing.
+- A synchronous render of a source that has to be fetched now says so, and an
+  inline source with no `rows` is an error (`InlineProvider` included); write
+  `rows: []` for a source with no rows.
+
 ## [6.2.0] - 2026-12-26
 
 ### Added

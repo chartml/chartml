@@ -51,6 +51,14 @@ pub trait ChartRenderer: Send + Sync {
         false
     }
 
+    /// What to draw instead of the chart when `data` holds nothing it can
+    /// show, or `None` when it holds something. The engine asks before it calls
+    /// [`render`](Self::render). By default only data with no rows is nothing to
+    /// show, and it is drawn as "No data".
+    fn nothing_to_show(&self, data: &DataTable, config: &ChartConfig) -> Option<ChartElement> {
+        data.is_empty().then(|| crate::no_data::element(config))
+    }
+
     /// Optional: provide default dimensions for this chart type.
     fn default_dimensions(&self, _spec: &VisualizeSpec) -> Option<Dimensions> {
         None

@@ -2,6 +2,7 @@ use chartml_core::plugin::{ChartRenderer, ChartConfig};
 use chartml_core::data::DataTable;
 use chartml_core::element::*;
 use chartml_core::error::ChartError;
+use chartml_core::no_data;
 use chartml_core::shapes::{ArcGenerator, PieLayout};
 use chartml_core::spec::{VisualizeSpec, FieldRef};
 use chartml_core::layout::{
@@ -144,6 +145,10 @@ impl ChartRenderer for PieRenderer {
             class: "chartml-chart chartml-pie-chart".to_string(),
             children,
         })
+    }
+
+    fn nothing_to_show(&self, data: &DataTable, config: &ChartConfig) -> Option<ChartElement> {
+        no_data::unplottable(data, config, no_data::Plotted::First)
     }
 
     fn default_dimensions(&self, _spec: &VisualizeSpec) -> Option<Dimensions> {

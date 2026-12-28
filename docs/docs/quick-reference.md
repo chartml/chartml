@@ -54,6 +54,7 @@ data:                           # One descriptor; every key is optional
   tool: tool_name               # Remote tool (required with mcp)
   arguments: { key: value }     # Optional JSON object (mcp only)
   result: { format: records, path: results }  # Read response as a table (mcp or url only; required with mcp)
+  columns: { month: string, revenue: number }  # Names and types of the columns, for results that cannot give them
   cache: { ttl: 6h }
 
 data:                           # Named sources: your names, each a descriptor

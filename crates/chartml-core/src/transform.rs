@@ -1,4 +1,4 @@
-use crate::data::{get_f64, get_string, Row};
+use crate::data::{get_f64, get_string, DataTable, Row};
 use crate::error::ChartError;
 use crate::spec::{AggregateSpec, Dimension, FilterGroup, FilterRule, SortSpec, TransformSpec};
 use std::collections::HashMap;
@@ -12,6 +12,36 @@ pub fn apply_transforms(data: Vec<Row>, spec: &TransformSpec) -> Result<Vec<Row>
     }
 
     Ok(result)
+}
+
+/// Apply transforms to a table. A result with no rows keeps its column names:
+/// those the aggregate defines, or the input's when it only filters or sorts.
+pub(crate) fn apply_transforms_to_table(
+    table: &DataTable,
+    spec: &TransformSpec,
+) -> Result<DataTable, ChartError> {
+    let rows = apply_transforms(table.to_rows(), spec)?;
+    if !rows.is_empty() {
+        return DataTable::from_rows(&rows);
+    }
+    let columns = match &spec.aggregate {
+        Some(agg) if !(agg.dimensions.is_empty() && agg.measures.is_empty()) => agg
+            .dimensions
+            .iter()
+            .map(dimension_name)
+            .chain(agg.measures.iter().map(|measure| measure.name.clone()))
+            .collect(),
+        _ => table.field_names(),
+    };
+    DataTable::from_rows_with_columns(&columns, &rows)
+}
+
+/// The column a dimension comes out as.
+fn dimension_name(dimension: &Dimension) -> String {
+    match dimension {
+        Dimension::Simple(name) => name.clone(),
+        Dimension::Detailed(spec) => spec.name.clone().unwrap_or_else(|| spec.column.clone()),
+    }
 }
 
 /// Aggregate data by dimensions with measures.
@@ -34,14 +64,7 @@ fn aggregate(data: &[Row], spec: &AggregateSpec) -> Result<Vec<Row>, ChartError>
     }
 
     // 1. Extract dimension output names and source column names
-    let dim_fields: Vec<String> = spec
-        .dimensions
-        .iter()
-        .map(|d| match d {
-            Dimension::Simple(name) => name.clone(),
-            Dimension::Detailed(spec) => spec.name.clone().unwrap_or_else(|| spec.column.clone()),
-        })
-        .collect();
+    let dim_fields: Vec<String> = spec.dimensions.iter().map(dimension_name).collect();
 
     let dim_columns: Vec<String> = spec
         .dimensions

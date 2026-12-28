@@ -253,7 +253,7 @@ fn mcp_sizes() -> chartml_core::spec::InlineData {
     chartml_core::spec::InlineData {
         mcp: Some("trakkt".into()),
         tool: Some("sizes".into()),
-        result: Some(ResultSpec { format: ResultFormat::Records, path: None }),
+        result: Some(Box::new(ResultSpec { format: ResultFormat::Records, path: None })),
         ..Default::default()
     }
 }

@@ -421,3 +421,12 @@
   padding: 1rem;
   background: var(--chartml-bg);
 }
+
+/* A chart with nothing to show. */
+.chartml-no-data {
+  fill: var(--chartml-text-secondary, #6b7280);
+}
+
+text.chartml-metric-label:not(.explicit-paint) {
+  fill: var(--chartml-text-secondary, #6b7280);
+}
