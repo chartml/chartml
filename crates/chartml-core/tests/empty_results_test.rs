@@ -1,5 +1,7 @@
 //! What a chart over no rows keeps and shows.
 
+#![cfg(not(target_arch = "wasm32"))]
+
 use chartml_core::pipeline::RenderOptions;
 use chartml_core::ChartML;
 
