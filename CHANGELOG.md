@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`chartml-chart-metric`**: a number too long for its card is drawn smaller,
+  down to 14px, instead of being cut off; a card too narrow for that breaks it.
+  A number that fits draws as before. The card is now a CSS size container, and
+  reads `--chartml-metric-value-size` and `--chartml-metric-card-padding` with
+  the previous sizes as defaults: a host that restyled either property with
+  `!important` should set the variable instead.
+
 - **`chartml-chart-cartesian`**: the first rotated labels of an x axis are no
   longer cut off at the chart's left edge. When they would be, the left margin
   is widened to hold them and the plot is narrower by that much, but never by

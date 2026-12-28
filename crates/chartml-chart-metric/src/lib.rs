@@ -19,6 +19,86 @@ use chartml_core::spec::VisualizeSpec;
 /// same layout or their value bands would no longer line up (CHA-11).
 const COMPACT_BELOW_HEIGHT_PX: f64 = 150.0;
 
+/// The smallest a value too long for its card is shrunk to.
+const SMALLEST_VALUE_PX: u32 = 14;
+
+/// The width of `c` in bold, in hundredths of the font size: the wider of
+/// DM Sans and the system UI font, rounded up. A character not listed counts
+/// as a whole em, which is as wide as a CJK one.
+fn char_width(c: char) -> u32 {
+    match c {
+        ' ' => 20,
+        '.' | ',' | ':' | '|' | 'i' | 'l' => 25,
+        ';' | 'j' => 26,
+        'I' => 27,
+        '\'' => 28,
+        '!' => 32,
+        'f' => 36,
+        'r' | 't' => 37,
+        '(' | ')' | '[' | ']' => 39,
+        '/' => 43,
+        '"' => 46,
+        '1' | '*' => 48,
+        'z' => 51,
+        's' => 52,
+        '?' | 'v' => 54,
+        'a' | 'k' | 'x' | 'F' | 'L' => 55,
+        'c' | 'e' | 'J' => 56,
+        '7' | '-' | 'n' | 'o' | 'u' | 'y' | 'E' => 58,
+        'h' => 59,
+        'g' => 60,
+        '2' | 'b' | 'd' | 'p' | 'q' | 'T' => 61,
+        'P' => 62,
+        '3' | '5' => 63,
+        'B' | 'S' | 'Z' => 64,
+        '4' | '8' | '$' | '£' | '₹' | '¢' | '+' | '−' | '=' | '<' | '>' | '~' | 'R' => 65,
+        '6' | '9' | '^' | 'K' => 66,
+        'Y' => 67,
+        '¥' | 'V' => 68,
+        'X' => 69,
+        '0' | '–' | 'A' => 70,
+        'D' | 'U' => 71,
+        '&' | 'N' => 72,
+        'C' | 'H' => 73,
+        '_' => 74,
+        'G' => 76,
+        '€' | 'O' | 'Q' => 78,
+        'w' => 80,
+        '#' | 'M' => 87,
+        '%' | 'm' => 90,
+        '—' => 93,
+        '@' => 103,
+        '‰' => 127,
+        _ => 100,
+    }
+}
+
+/// The width in em of the longest part of `text` that cannot break.
+fn longest_word_em(text: &str) -> f64 {
+    let hundredths = text
+        .split(' ')
+        .map(|word| word.chars().map(char_width).sum::<u32>())
+        .max()
+        .unwrap_or(0);
+    // 5% more: the system font spaces small text wider than large.
+    f64::from(hundredths) * 1.05 / 100.0
+}
+
+/// The CSS size of the value: the layout's (or the host's
+/// `--chartml-metric-value-size`) while the value fits the card and its
+/// padding, and otherwise the size at which it fits between the padding.
+/// The card is the size container `cqi` reads.
+fn value_font_size(layout: &Layout, em: f64) -> String {
+    let size = format!("var(--chartml-metric-value-size, {}px)", layout.value_font_px);
+    let padding = layout.padding();
+    // `clamp(a, huge, b)` is `b`, and `clamp(a, negative, b)` is `a`: the
+    // middle term picks between the two on whether the value fits.
+    format!(
+        "max({SMALLEST_VALUE_PX}px, clamp(min({size}, calc(100cqi / {em:.3})), \
+         calc((100cqi + {padding} - {size} * {em:.3}) * 1000), {size}))"
+    )
+}
+
 /// The measurements one card layout is built from.
 ///
 /// Every card of a given height uses the same `Layout`, whether or not it has a
@@ -44,6 +124,11 @@ struct Layout {
 }
 
 impl Layout {
+    /// The card's padding, which `--chartml-metric-card-padding` overrides.
+    fn padding(&self) -> String {
+        format!("var(--chartml-metric-card-padding, {}px)", self.padding_px)
+    }
+
     /// The layout of cards at least `COMPACT_BELOW_HEIGHT_PX` tall.
     ///
     /// 20px is the label's line box at its 14px font size, so the trend reads
@@ -192,8 +277,9 @@ impl ChartRenderer for MetricRenderer {
         });
 
         // Value
+        let em = longest_word_em(&formatted_value);
         let mut value_style = HashMap::from([
-                ("font-size".to_string(), format!("{}px", layout.value_font_px)),
+                ("font-size".to_string(), value_font_size(layout, em)),
                 ("font-weight".to_string(), "bold".to_string()),
                 ("color".to_string(), format!("var(--chartml-text, {})", config.theme.text)),
                 ("grid-row".to_string(), "value".to_string()),
@@ -206,6 +292,12 @@ impl ChartRenderer for MetricRenderer {
             ]);
         if let Some(line_px) = layout.value_line_px {
             value_style.insert("line-height".to_string(), format!("{line_px}px"));
+        }
+        // A card too narrow for the value even at its smallest breaks it
+        // rather than cutting it.
+        let narrowest = config.width - f64::from(layout.padding_px);
+        if em * f64::from(SMALLEST_VALUE_PX) > narrowest {
+            value_style.insert("overflow-wrap".to_string(), "anywhere".to_string());
         }
         card_children.push(ChartElement::Span {
             class: "chartml-metric-value".to_string(),
@@ -281,7 +373,9 @@ impl ChartRenderer for MetricRenderer {
                 ("grid-template-rows".to_string(), layout.row_template()),
                 ("grid-template-columns".to_string(), "minmax(0, 1fr)".to_string()),
                 ("justify-items".to_string(), "center".to_string()),
-                ("padding".to_string(), format!("{}px", layout.padding_px)),
+                ("padding".to_string(), layout.padding()),
+                // What the value's size is measured against.
+                ("container-type".to_string(), "inline-size".to_string()),
                 ("height".to_string(), "100%".to_string()),
                 ("box-sizing".to_string(), "border-box".to_string()),
             ]),
@@ -1074,12 +1168,17 @@ mod tests {
         }
     }
 
+    /// The px a property is drawn at where the host sets no variable.
     fn px(style: &HashMap<String, String>, prop: &str) -> f64 {
-        let raw = style.get(prop).unwrap_or_else(|| panic!("missing {prop}"));
-        raw.strip_suffix("px")
-            .unwrap_or_else(|| panic!("{prop} {raw:?} is not a px length"))
-            .parse()
-            .unwrap_or_else(|_| panic!("{prop} {raw:?} is not a number"))
+        let value = style.get(prop).unwrap_or_else(|| panic!("no {prop} in {style:?}"));
+        let fallback = match value.split_once("var(--chartml-metric-") {
+            Some((_, rest)) => rest.split_once(", ").and_then(|(_, rest)| rest.split_once(')')).map(|(px, _)| px),
+            None => Some(value.as_str()),
+        };
+        fallback
+            .and_then(|v| v.strip_suffix("px"))
+            .and_then(|v| v.parse().ok())
+            .unwrap_or_else(|| panic!("{prop}: {value:?} is not a px length"))
     }
 
     fn span_style(children: &[ChartElement], class: &str) -> HashMap<String, String> {
@@ -1157,13 +1256,38 @@ mod tests {
             tall.get("grid-template-rows").map(String::as_str),
             Some("[label] minmax(2.5em, max-content) [value] 1fr [trend] minmax(20px, max-content)"),
         );
-        assert_eq!(tall.get("padding").map(String::as_str), Some("20px"));
+        assert_eq!(px(&tall, "padding"), 20.0);
 
         let (short, _) = render_metric_card("Revenue", true, 300.0, 149.0);
         assert_eq!(
             short.get("grid-template-rows").map(String::as_str),
             Some("[label] minmax(16px, max-content) [value] 1fr [trend] minmax(16px, max-content)"),
         );
-        assert_eq!(short.get("padding").map(String::as_str), Some("8px"));
+        assert_eq!(px(&short, "padding"), 8.0);
+    }
+
+    #[test]
+    fn the_value_size_follows_the_card_and_the_hosts_variables() {
+        let (card, children) = render_metric_card("Revenue", false, 300.0, 150.0);
+        assert_eq!(card.get("container-type").map(String::as_str), Some("inline-size"));
+        assert_eq!(card["padding"], "var(--chartml-metric-card-padding, 20px)");
+        let value = span_style(&children, "chartml-metric-value");
+        let size = &value["font-size"];
+        assert!(size.starts_with("max(14px, clamp(min(var(--chartml-metric-value-size, 36px), calc(100cqi / "), "{size}");
+        assert!(size.contains("var(--chartml-metric-card-padding, 20px)"), "{size}");
+        assert!(!value.contains_key("overflow-wrap"));
+    }
+
+    #[test]
+    fn a_value_is_estimated_by_its_longest_word() {
+        assert_eq!(longest_word_em("42"), f64::from(65 + 61) * 1.05 / 100.0);
+        assert_eq!(longest_word_em("1 000"), longest_word_em("000"));
+        assert_eq!(longest_word_em("値段"), 2.1);
+    }
+
+    #[test]
+    fn only_a_card_too_narrow_at_the_smallest_size_breaks_the_value() {
+        let narrow = render_metric_card("Revenue", false, 30.0, 150.0).1;
+        assert_eq!(span_style(&narrow, "chartml-metric-value")["overflow-wrap"], "anywhere");
     }
 }
