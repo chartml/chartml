@@ -10,6 +10,9 @@ use arrow::array::RecordBatch;
 use arrow::datatypes::SchemaRef;
 use chartml_core::error::ChartError;
 use chartml_core::spec::AggregateSpec;
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion::functions::core::expr_fn::nullif;
+use datafusion::logical_expr::{Expr, LogicalPlan, Operator};
 use datafusion::prelude::*;
 
 use crate::sql_builder;
@@ -96,7 +99,12 @@ async fn execute_plain(
     output_table: &str,
 ) -> Result<String, ChartError> {
     let sql = sql_builder::build_aggregate_sql(current_table, spec);
-    let (schema, batches) = run_sql(ctx, &sql).await?;
+    let mut query = statement(ctx, &sql).await?;
+    // Only measures with no dimensions give a row when nothing reaches them.
+    if spec.dimensions.is_empty() {
+        query = ratios_of_nothing(query).await?;
+    }
+    let (schema, batches) = collect(query).await?;
     register_batches(ctx, output_table, schema, batches).await
 }
 
@@ -171,17 +179,91 @@ fn inject_insertion_order(sql: &str, order_alias: &str, order_expr: &str) -> Str
     result
 }
 
+/// When no row reaches the aggregate, a count is 0, and a whole-number division
+/// by it would fail the step, when a ratio of nothing has no value. So each
+/// divisor `d` then becomes `NULLIF(d, 0)`. A query that rows do reach is
+/// returned as it is.
+async fn ratios_of_nothing(query: DataFrame) -> Result<DataFrame, ChartError> {
+    let (state, plan) = query.into_parts();
+    let mut input = None;
+    let mut divides = false;
+    plan.apply(|node| {
+        if let LogicalPlan::Aggregate(aggregate) = node {
+            input = Some(aggregate.input.as_ref().clone());
+        }
+        node.apply_expressions(|expr| {
+            divides |= expr.exists(|e| Ok(is_division(e)))?;
+            Ok(TreeNodeRecursion::Continue)
+        })
+    })
+    .map_err(sql_error)?;
+    match input {
+        Some(input) if divides => {
+            let rows = DataFrame::new(state.clone(), input)
+                .count()
+                .await
+                .map_err(collect_error)?;
+            let plan = if rows == 0 {
+                null_over_zero(plan).map_err(sql_error)?
+            } else {
+                plan
+            };
+            Ok(DataFrame::new(state, plan))
+        }
+        _ => Ok(DataFrame::new(state, plan)),
+    }
+}
+
+fn is_division(expr: &Expr) -> bool {
+    matches!(expr, Expr::BinaryExpr(binary) if binary.op == Operator::Divide)
+}
+
+/// `plan` with each divisor `d` of its projections and filters made
+/// `NULLIF(d, 0)`.
+fn null_over_zero(plan: LogicalPlan) -> datafusion::error::Result<LogicalPlan> {
+    plan.transform_up(|node| {
+        if !matches!(node, LogicalPlan::Projection(_) | LogicalPlan::Filter(_)) {
+            return Ok(Transformed::no(node));
+        }
+        node.map_expressions(|expr| {
+            expr.transform_up(|expr| {
+                Ok(match expr {
+                    Expr::BinaryExpr(mut binary) if binary.op == Operator::Divide => {
+                        binary.right = Box::new(nullif(*binary.right, lit(0_i64)));
+                        Transformed::yes(Expr::BinaryExpr(binary))
+                    }
+                    other => Transformed::no(other),
+                })
+            })
+        })?
+        .map_data(LogicalPlan::recompute_schema)
+    })
+    .map(|transformed| transformed.data)
+}
+
+fn sql_error(e: datafusion::error::DataFusionError) -> ChartError {
+    ChartError::DataError(format!("Aggregate stage SQL error: {}", e))
+}
+
+fn collect_error(e: datafusion::error::DataFusionError) -> ChartError {
+    ChartError::DataError(format!("Aggregate stage collect error: {}", e))
+}
+
+/// Parse and plan a SQL statement.
+async fn statement(ctx: &SessionContext, sql: &str) -> Result<DataFrame, ChartError> {
+    run_statement(ctx, sql).await.map_err(sql_error)
+}
+
+async fn collect(query: DataFrame) -> Result<(SchemaRef, Vec<RecordBatch>), ChartError> {
+    collect_with_schema(query).await.map_err(collect_error)
+}
+
 /// Execute a SQL statement and return its schema and record batches.
 async fn run_sql(
     ctx: &SessionContext,
     sql: &str,
 ) -> Result<(SchemaRef, Vec<RecordBatch>), ChartError> {
-    let df = run_statement(ctx, sql)
-        .await
-        .map_err(|e| ChartError::DataError(format!("Aggregate stage SQL error: {}", e)))?;
-    collect_with_schema(df)
-        .await
-        .map_err(|e| ChartError::DataError(format!("Aggregate stage collect error: {}", e)))
+    collect(statement(ctx, sql).await?).await
 }
 
 /// Remove a column by name from the schema and every batch.

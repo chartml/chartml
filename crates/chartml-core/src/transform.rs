@@ -143,7 +143,7 @@ fn aggregate(data: &[Row], spec: &AggregateSpec) -> Result<Vec<Row>, ChartError>
                     rows.first().map(|r| get_f64(r, col).unwrap_or(0.0))
                 }
             } else if let Some(ref expr) = measure.expression {
-                evaluate_expression(&out_row, expr)?
+                evaluate_expression(&out_row, expr, data.is_empty())?
             } else {
                 Some(0.0)
             };
@@ -181,8 +181,7 @@ fn compute_aggregation(rows: &[&Row], column: &str, agg: &str) -> Result<Option<
     if rows.is_empty() {
         return match agg {
             "count" | "countDistinct" => Ok(Some(0.0)),
-            "sum" | "avg" | "min" | "max" | "median" | "stddev" | "variance" => Ok(None),
-            other if is_percentile(other) => Ok(None),
+            "sum" | "avg" | "min" | "max" | "median" => Ok(None),
             other => Err(unknown_aggregation(other)),
         };
     }
@@ -218,20 +217,15 @@ fn compute_aggregation(rows: &[&Row], column: &str, agg: &str) -> Result<Option<
     }))
 }
 
-/// `percentile50` and the like.
-fn is_percentile(agg: &str) -> bool {
-    agg.strip_prefix("percentile")
-        .is_some_and(|rank| rank.parse::<u32>().is_ok())
-}
-
 fn unknown_aggregation(agg: &str) -> ChartError {
     ChartError::InvalidSpec(format!("Unknown aggregation: {}", agg))
 }
 
 /// Evaluate a simple arithmetic expression referencing fields already computed in the row.
 /// Supports: field_a / field_b, field_a * field_b, field_a + field_b, field_a - field_b
-/// An expression over an empty value is empty.
-fn evaluate_expression(row: &Row, expr: &str) -> Result<Option<f64>, ChartError> {
+/// An expression over an empty value is empty, and so is a division by zero
+/// when the source has no rows.
+fn evaluate_expression(row: &Row, expr: &str, over_no_rows: bool) -> Result<Option<f64>, ChartError> {
     let empty = |name: &str| row.get(name) == Some(&serde_json::Value::Null);
     // Find the operator
     let operators = ['/', '*', '+', '-'];
@@ -259,6 +253,10 @@ fn evaluate_expression(row: &Row, expr: &str) -> Result<Option<f64>, ChartError>
                     right_name
                 ))
             })?;
+
+            if *op == '/' && right_val == 0.0 && over_no_rows {
+                return Ok(None);
+            }
 
             return Ok(Some(match op {
                 '+' => left_val + right_val,

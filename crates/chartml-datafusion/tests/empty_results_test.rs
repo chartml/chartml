@@ -366,16 +366,46 @@ async fn both_engines_aggregate_no_rows_alike() {
             ])),
             vec![],
         ),
-        (
-            json!({ "measures": [measure("stddev", "sd"), measure("variance", "var"), measure("percentile90", "p")] }),
-            vec![["sd", "var", "p"].map(|name| (name.to_string(), None)).into_iter().collect()],
-        ),
     ] {
         for (engine, chartml) in [("built in", &built_in), ("DataFusion", &datafusion)] {
             let result = aggregated_by(chartml, &aggregate).await;
             assert_eq!(result.as_ref(), Ok(&rows), "{engine}: {aggregate}");
         }
     }
+    // The built-in engine has no standard deviation, variance or percentile,
+    // over no rows as over some.
+    for aggregation in ["stddev", "variance", "percentile90"] {
+        let aggregate = json!({ "measures": [measure(aggregation, "v")] });
+        let empty: BTreeMap<_, _> = [("v".to_string(), None)].into_iter().collect();
+        assert_eq!(aggregated_by(&datafusion, &aggregate).await, Ok(vec![empty]), "{aggregation}");
+        let error = aggregated_by(&built_in, &aggregate).await.expect_err(aggregation);
+        assert!(error.contains("Unknown aggregation"), "{aggregation}: {error}");
+    }
+    // A ratio over nothing has no value.
+    let ratio = json!({ "measures": [
+        measure("count", "n"),
+        measure("countDistinct", "d"),
+        { "name": "r", "expression": "d / n" },
+    ] });
+    for (engine, chartml) in [("built in", &built_in), ("DataFusion", &datafusion)] {
+        let result = aggregated_by(chartml, &ratio).await;
+        let row: BTreeMap<_, _> = [("n", Some(0.0)), ("d", Some(0.0)), ("r", None)]
+            .map(|(name, value)| (name.to_string(), value))
+            .into_iter()
+            .collect();
+        assert_eq!(result, Ok(vec![row]), "{engine}");
+    }
+    // A name with a space or a slash divides like any other.
+    let named = json!({ "measures": [
+        measure("sum", "net sales"),
+        measure("count", "km/h orders"),
+        { "name": "r", "expression": "net sales / km/h orders" },
+    ] });
+    let row: BTreeMap<_, _> = [("net sales", None), ("km/h orders", Some(0.0)), ("r", None)]
+        .map(|(name, value)| (name.to_string(), value))
+        .into_iter()
+        .collect();
+    assert_eq!(aggregated_by(&datafusion, &named).await, Ok(vec![row]));
     for aggregate in [
         json!({ "measures": [{ "column": "nosuch", "aggregation": "count", "name": "n" }] }),
         json!({ "dimensions": ["nosuch"], "measures": [measure("sum", "s")] }),
@@ -385,5 +415,30 @@ async fn both_engines_aggregate_no_rows_alike() {
             let message = result.expect_err(&format!("{engine}: {aggregate} succeeded"));
             assert!(message.contains("nosuch"), "{engine}: {message}");
         }
+    }
+}
+
+/// The rows a filter leaves out do not reach the aggregate either.
+#[tokio::test]
+async fn a_ratio_of_counts_has_no_value_when_a_filter_leaves_no_rows() {
+    let source = DataTable::from_rows(&[[("team".to_string(), json!("a"))].into_iter().collect()])
+        .expect("a table");
+    let counted = |team: &str| {
+        json!({ "aggregate": {
+            "measures": [
+                { "column": "team", "aggregation": "count", "name": "n" },
+                { "column": "team", "aggregation": "countDistinct", "name": "d" },
+                { "name": "r", "expression": "d / n" },
+            ],
+            "filters": { "rules": [{ "field": "team", "operator": "=", "value": team }] },
+        } })
+    };
+    for (team, n, r) in [("b", 0.0, None), ("a", 1.0, Some(1.0))] {
+        let data = run(&[("sales", source.clone())], counted(team))
+            .await
+            .expect("aggregate");
+        assert_eq!(data.num_rows(), 1, "{team}");
+        assert_eq!(data.get_f64(0, "n"), Some(n), "{team}");
+        assert_eq!(data.get_f64(0, "r"), r, "{team}");
     }
 }
