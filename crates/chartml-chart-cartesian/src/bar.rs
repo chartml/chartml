@@ -10,9 +10,9 @@ use chartml_core::spec::{ChartMode, Orientation};
 
 use chartml_core::layout::labels::{TextMetrics, measure_text};
 
-use chartml_core::layout::legend::{LegendBlock, LegendConfig, LegendMark};
+use chartml_core::layout::legend::{LegendBlock, LegendConfig, LegendMark, LegendPosition};
 
-use crate::helpers::{make_room_for_rotated_labels, shortest_names_margin, RotatedLabels, cartesian_grid, bar_data_label, horizontal_label_position, point_data_labels, DATA_LABEL_OFFSET, emit_zero_line_if_crosses, format_value, generate_annotations, generate_x_axis, generate_x_axis_numeric, generate_x_axis_with_display, generate_y_axis_with_display, generate_y_axis_numeric, generate_y_axis_numeric_right, get_color_field, get_data_labels_config, get_field_name, get_x_format, get_y_axis_bounds, get_y_format, offset_element};
+use crate::helpers::{CATEGORY_NAME_OFFSET, make_room_for_rotated_labels, shortest_names_margin, RotatedLabels, cartesian_grid, bar_data_label, horizontal_label_position, point_data_labels, DATA_LABEL_OFFSET, emit_zero_line_if_crosses, format_value, generate_annotations, generate_x_axis, generate_x_axis_numeric, generate_x_axis_with_display, generate_y_axis_with_display, generate_y_axis_numeric, generate_y_axis_numeric_right, get_color_field, get_data_labels_config, get_field_name, get_x_format, get_y_axis_bounds, get_y_format, offset_element};
 
 /// Position of a bar segment within a stacked bar group.
 ///
@@ -611,6 +611,11 @@ pub fn render_bar(data: &DataTable, config: &ChartConfig) -> Result<ChartElement
         axis_label_metrics: TextMetrics::from_theme_axis_label(&config.theme),
         ..Default::default()
     };
+    // Horizontal bars carry their category names at the left, where long ones
+    // would leave the bars no width: names get at most half of it.
+    if is_horizontal {
+        margin_config.max_left_margin = margin_config.max_left_margin.min(config.width / 2.0);
+    }
     let series = color_field.as_ref().map(|field| data.unique_values(field)).unwrap_or_default();
     let plot_estimate = calculate_margins(&margin_config).inner_width(config.width);
     let legend = LegendBlock::fitted(
@@ -715,7 +720,12 @@ pub fn render_bar(data: &DataTable, config: &ChartConfig) -> Result<ChartElement
     // Axes (use domain_min/domain_max instead of 0.0/value_max)
     let axis_elements = if is_horizontal {
         // Category y-axis: generate at x=0 relative, then offset by margins.left
-        let x_axis = generate_y_axis_with_display(&categories, display_labels.as_deref(), (0.0, inner_height), 0.0, None, &config.theme);
+        let legend_beside = legend
+            .as_ref()
+            .filter(|l| l.placement.position == LegendPosition::Left)
+            .map_or(0.0, |l| l.reserve().side_inset());
+        let names_width = margins.left - legend_beside - CATEGORY_NAME_OFFSET;
+        let x_axis = generate_y_axis_with_display(&categories, display_labels.as_deref(), (0.0, inner_height), 0.0, names_width, &config.theme);
         let y_axis = generate_x_axis_numeric(&crate::helpers::XAxisNumericParams {
             domain: (domain_min, domain_max),
             range: (0.0, inner_width),

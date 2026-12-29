@@ -1032,7 +1032,7 @@ fonts:
 - `strokeWidth` - Line thickness in pixels for line paths and area outlines (number, 0 or more)
 - `legend` - Legend configuration:
   - `position` - `top`, `right`, `bottom` (default), `left` or `none` (no legend, and no room kept for one)
-  - `orientation` - `horizontal` (items side by side, wrapping onto up to three rows) or `vertical` (one item per row). Defaults to `vertical` at the left or right and `horizontal` at the top or bottom. A left or right legend takes at most 30% of the chart width; longer labels end in an ellipsis. In a short or crowded chart the marks keep at least half the height: a top or bottom legend gets fewer rows, x axis labels are cut, and if that is not enough the legend is left out.
+  - `orientation` - `horizontal` (items side by side, wrapping onto up to three rows) or `vertical` (one item per row). Defaults to `vertical` at the left or right and `horizontal` at the top or bottom. A left or right legend takes at most 30% of the chart width; longer labels end in an ellipsis. In a short or crowded chart the marks keep at least half the height: a top or bottom legend gets fewer rows, x axis labels are cut, and if that is not enough the legend is left out. The category names of horizontal bars take at most half the width; a longer name is cut with an ellipsis and shown in full on hover.
   - Any other value fails the render with an error naming the field.
 
 **Inline style properties** (accepted in an inline `style` on a chart, in `visualize.style`, or in a Config; not in a Style component). The engine reads them from `visualize.style`:

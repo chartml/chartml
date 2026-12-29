@@ -19,6 +19,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `margins::X_AXIS_TITLE_ROW` and two `MarginConfig` fields,
   `top_padding_given` and `bottom_padding_given`; code that builds
   `MarginConfig` without `..Default::default()` must add them.
+- **`chartml-chart-cartesian`**: the category names of horizontal bars take at
+  most half the width; a longer name is cut with an ellipsis and shown in full
+  on hover. Names that fit draw as before.
 - **`chartml-chart-metric`**: a number too long for its card is drawn smaller,
   down to 14px, instead of being cut off; a card too narrow for that breaks it.
   A number that fits draws as before. The card is now a CSS size container, and

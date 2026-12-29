@@ -876,6 +876,9 @@ fn push_tick_label(elements: &mut Vec<ChartElement>, text: ChartElement, shown: 
     }
 }
 
+/// Room between a category name at the left and the axis line.
+pub(crate) const CATEGORY_NAME_OFFSET: f64 = 8.0;
+
 /// Generate y-axis with optional separate display labels.
 /// `band_keys` are used for ScaleBand positioning (must be unique).
 /// `display_label_overrides`, when Some, provides the text to show (may contain duplicates).
@@ -884,10 +887,11 @@ pub fn generate_y_axis_with_display(
     display_label_overrides: Option<&[String]>,
     range: (f64, f64),
     x_position: f64,
-    _formatter: Option<&str>,
+    max_name_width: f64,
     theme: &Theme,
 ) -> Vec<ChartElement> {
     let band = ScaleBand::new(band_keys.to_vec(), range);
+    let metrics = TextMetrics::from_theme_axis_label(theme);
     let bandwidth = band.bandwidth();
     let mut elements = Vec::new();
 
@@ -924,11 +928,13 @@ pub fn generate_y_axis_with_display(
         });
 
         // Label
+        let label = &display_labels[i];
+        let shown = truncate_label_with_metrics(label, max_name_width, &metrics);
         let ts = TextStyle::for_role(theme, TextRole::AxisLabel);
-        elements.push(ChartElement::Text {
-            x: x_position - 8.0,
+        let text = ChartElement::Text {
+            x: x_position - CATEGORY_NAME_OFFSET,
             y,
-            content: display_labels[i].clone(),
+            content: shown.clone(),
             anchor: TextAnchor::End,
             dominant_baseline: Some("middle".to_string()),
             transform: None,
@@ -940,7 +946,8 @@ pub fn generate_y_axis_with_display(
             fill: Some(theme.axis_text_color().to_string()),
             class: paint_class("tick-label axis-label", theme.axis_label_color.is_some()),
             data: None,
-        });
+        };
+        push_tick_label(&mut elements, text, &shown, label);
     }
 
     elements
