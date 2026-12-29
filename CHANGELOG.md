@@ -42,6 +42,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The built-in aggregate's `=`, `!=` and `in` filters compare numbers by value,
+  so a computed `2.0` equals a written `2`. A chart filtered on a computed
+  number may now show rows it wrongly left out, or leave out rows it wrongly
+  showed.
 - A SQL, aggregate or forecast step whose result has no rows now succeeds and
   keeps its columns, instead of failing.
 - A synchronous render of a source that has to be fetched now says so, and an

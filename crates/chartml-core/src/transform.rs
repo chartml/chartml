@@ -259,11 +259,11 @@ fn eval_filter_rule(row: &Row, rule: &FilterRule) -> bool {
         "=" | "==" => rule
             .value
             .as_ref()
-            .is_some_and(|v| field_val == Some(v)),
+            .is_some_and(|v| field_val.is_some_and(|field| same_value(field, v))),
         "!=" => rule
             .value
             .as_ref()
-            .is_some_and(|v| field_val != Some(v)),
+            .is_some_and(|v| !field_val.is_some_and(|field| same_value(field, v))),
         ">" => compare_values(field_val, rule.value.as_ref(), |a, b| a > b),
         ">=" => compare_values(field_val, rule.value.as_ref(), |a, b| a >= b),
         "<" => compare_values(field_val, rule.value.as_ref(), |a, b| a < b),
@@ -272,7 +272,7 @@ fn eval_filter_rule(row: &Row, rule: &FilterRule) -> bool {
             if let (Some(fv), Some(serde_json::Value::Array(arr))) =
                 (field_val, rule.value.as_ref())
             {
-                arr.contains(fv)
+                arr.iter().any(|v| same_value(fv, v))
             } else {
                 false
             }
@@ -287,6 +287,20 @@ fn eval_filter_rule(row: &Row, rule: &FilterRule) -> bool {
             }
         }
         _ => true, // unknown operator, pass through
+    }
+}
+
+/// Whether two values are equal. Numbers are compared by their value, so that a
+/// computed `2.0` equals a written `2`; a number never equals text.
+fn same_value(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match (a, b) {
+        (Value::Number(a), Value::Number(b)) => match (a.as_i64(), b.as_i64()) {
+            // Whole numbers that fit an `i64` stay exact.
+            (Some(a), Some(b)) => a == b,
+            _ => a.as_f64() == b.as_f64(),
+        },
+        _ => a == b,
     }
 }
 
@@ -417,6 +431,32 @@ mod tests {
             .find(|r| get_string(r, "region") == Some("East".to_string()))
             .unwrap();
         assert_eq!(get_f64(east, "total_revenue"), Some(300.0));
+    }
+
+    /// The regions whose `n`, a count of their rows, passes `operator value`.
+    fn regions_counting(operator: &str, value: serde_json::Value) -> Vec<String> {
+        let spec: AggregateSpec = serde_json::from_value(json!({
+            "dimensions": ["region"],
+            "measures": [{ "column": "revenue", "aggregation": "count", "name": "n" }],
+            "filters": { "rules": [{ "field": "n", "operator": operator, "value": value }] },
+        }))
+        .unwrap();
+        aggregate(&sales_data(), &spec)
+            .unwrap()
+            .iter()
+            .filter_map(|row| get_string(row, "region"))
+            .collect()
+    }
+
+    #[test]
+    fn a_computed_number_equals_the_number_written() {
+        assert_eq!(regions_counting("=", json!(2)), ["North", "South"]);
+        assert_eq!(regions_counting("==", json!(1.0)), ["East"]);
+        assert_eq!(regions_counting("!=", json!(2)), ["East"]);
+        assert_eq!(regions_counting("in", json!([1, 3])), ["East"]);
+        // Text is not turned into a number.
+        assert!(regions_counting("=", json!("2")).is_empty());
+        assert_eq!(regions_counting("!=", json!("2")), ["North", "South", "East"]);
     }
 
     #[test]
