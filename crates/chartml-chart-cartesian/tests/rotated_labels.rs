@@ -147,8 +147,8 @@ fn a_tall_combined_chart_holds_its_rotated_labels() {
     }
 }
 
-/// At 150px the labels get a quarter of the plot, so they are longer than with
-/// no room of their own, still cut, and clear of the legend.
+/// At 150px the chart is crowded: its labels are cut, to no fewer than four
+/// letters, so that the marks keep their height and the legend its row.
 #[test]
 fn a_short_combined_chart_keeps_three_quarters_of_its_plot() {
     let names = names(12);
@@ -163,7 +163,7 @@ fn a_short_combined_chart_keeps_three_quarters_of_its_plot() {
             let (plot, whole) = (plot_height(&drawn), plot_height(&draw(&without, width)));
             assert!(plot >= whole * 0.75 - 1e-6, "plot {plot} of {whole} at {width}");
             let shortest = labels_of(&drawn).iter().map(|l| l.chars().count()).min().unwrap_or(0);
-            assert!(shortest > "Prod…".chars().count(), "labels of {shortest} at {width}");
+            assert!(shortest >= "Prod…".chars().count(), "labels of {shortest} at {width}");
             let (bottom, legend) = labels_bottom_and_legend_top(&drawn);
             assert!(bottom < legend, "labels reach {bottom}, legend starts at {legend}");
         }

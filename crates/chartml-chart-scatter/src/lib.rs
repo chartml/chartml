@@ -53,22 +53,20 @@ impl ChartRenderer for ScatterRenderer {
             vec![]
         };
 
-        // Lay out the legend first so the margins keep room for it.
-        let legend = LegendBlock::for_series(
-            config,
-            &color_categories,
-            &config.colors,
-            LegendConfig::for_theme(&config.theme),
-        )?;
         let mut margin_config = MarginConfig {
             chart_height: height,
             tick_value_metrics: TextMetrics::from_theme_tick_value(&config.theme),
             axis_label_metrics: TextMetrics::from_theme_axis_label(&config.theme),
             ..Default::default()
         };
-        if let Some(ref legend) = legend {
-            legend.reserve().apply_to(&mut margin_config);
-        }
+        let legend = LegendBlock::fitted(
+            config,
+            &color_categories,
+            &config.colors,
+            LegendConfig::for_theme(&config.theme),
+            &mut margin_config,
+            0.0,
+        )?;
         let margins = calculate_margins(&margin_config);
         let inner_width = margins.inner_width(width);
         let inner_height = margins.inner_height(height);

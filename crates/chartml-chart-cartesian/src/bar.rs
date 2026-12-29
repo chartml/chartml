@@ -12,7 +12,7 @@ use chartml_core::layout::labels::{TextMetrics, measure_text};
 
 use chartml_core::layout::legend::{LegendBlock, LegendConfig, LegendMark};
 
-use crate::helpers::{make_room_for_rotated_labels, RotatedLabels, cartesian_grid, bar_data_label, horizontal_label_position, point_data_labels, DATA_LABEL_OFFSET, emit_zero_line_if_crosses, format_value, generate_annotations, generate_x_axis, generate_x_axis_numeric, generate_x_axis_with_display, generate_y_axis_with_display, generate_y_axis_numeric, generate_y_axis_numeric_right, get_color_field, get_data_labels_config, get_field_name, get_x_format, get_y_axis_bounds, get_y_format, offset_element};
+use crate::helpers::{make_room_for_rotated_labels, shortest_names_margin, RotatedLabels, cartesian_grid, bar_data_label, horizontal_label_position, point_data_labels, DATA_LABEL_OFFSET, emit_zero_line_if_crosses, format_value, generate_annotations, generate_x_axis, generate_x_axis_numeric, generate_x_axis_with_display, generate_y_axis_with_display, generate_y_axis_numeric, generate_y_axis_numeric_right, get_color_field, get_data_labels_config, get_field_name, get_x_format, get_y_axis_bounds, get_y_format, offset_element};
 
 /// Position of a bar segment within a stacked bar group.
 ///
@@ -586,17 +586,6 @@ pub fn render_bar(data: &DataTable, config: &ChartConfig) -> Result<ChartElement
         display.to_vec()
     };
 
-    // Lay out the legend first so the margins keep room for it.
-    let legend = match color_field {
-        Some(ref color_f) => LegendBlock::for_series(
-            config,
-            &data.unique_values(color_f),
-            &config.colors,
-            LegendConfig::for_theme(&config.theme),
-        )?,
-        None => None,
-    };
-
     // Step 2: Calculate margins including rotation
     let has_x_axis_label = config.visualize.axes.as_ref()
         .and_then(|a| a.x.as_ref())
@@ -622,9 +611,16 @@ pub fn render_bar(data: &DataTable, config: &ChartConfig) -> Result<ChartElement
         axis_label_metrics: TextMetrics::from_theme_axis_label(&config.theme),
         ..Default::default()
     };
-    if let Some(ref legend) = legend {
-        legend.reserve().apply_to(&mut margin_config);
-    }
+    let series = color_field.as_ref().map(|field| data.unique_values(field)).unwrap_or_default();
+    let plot_estimate = calculate_margins(&margin_config).inner_width(config.width);
+    let legend = LegendBlock::fitted(
+        config,
+        &series,
+        &config.colors,
+        LegendConfig::for_theme(&config.theme),
+        &mut margin_config,
+        if is_horizontal { 0.0 } else { shortest_names_margin(&formatted_for_strategy, plot_estimate, has_x_axis_label, &config.theme) },
+    )?;
     let mut margins = calculate_margins(&margin_config);
     // Horizontal bars have no x labels to rotate: theirs are the value ticks.
     let margin_bottom = margins.bottom - margin_config.bottom_legend_extent();
@@ -1512,13 +1508,12 @@ fn render_combo(
         .and_then(|a| a.x.as_ref())
         .and_then(|a| a.label.as_ref())
         .is_some();
-    // Lay out the legend first so the margins keep room for it.
+    // The legend's entries; it is laid out once the margins are known.
     let legend_entries = combo_legend_entries(data, config, fields, is_stacked, color_field.as_deref());
     let (names, colors): (Vec<String>, Vec<String>) =
         legend_entries.iter().map(|(n, c, _)| (n.clone(), c.clone())).unzip();
     // Combo legend items are spaced a little wider than the other charts'.
     let legend_config = LegendConfig { item_padding: 16.0, ..LegendConfig::for_theme(&config.theme) };
-    let legend = LegendBlock::for_series(config, &names, &colors, legend_config)?;
     let mut margin_config = MarginConfig {
         has_title: config.title.is_some(),
         // The left axis title is drawn left of the tick labels: reserve its room.
@@ -1532,21 +1527,36 @@ fn render_combo(
         axis_label_metrics: TextMetrics::from_theme_axis_label(&config.theme),
         ..Default::default()
     };
-    let legend_reserve = legend.as_ref().map(|l| l.reserve()).unwrap_or_default();
-    legend_reserve.apply_to(&mut margin_config);
     // Labels that turn and would be cut get more room below the axis, decided
     // for the plot width the side margins leave. It takes at most a quarter of
-    // the plot height the chart has without it; labels that do not fit even
-    // then are cut to the room.
+    // the plot height the chart has without it, with its legend laid out in
+    // full; labels that do not fit even then are cut to the room.
     let display = crate::helpers::format_display_labels(&categories, x_format.as_deref());
-    let unrotated = calculate_margins(&margin_config);
+    let mut reserved = margin_config.clone();
+    if let Some(full) = LegendBlock::for_series(config, &names, &colors, legend_config.clone())? {
+        full.reserve().apply_to(&mut reserved);
+    }
+    let unrotated = calculate_margins(&reserved);
     let plot_width = unrotated.inner_width(config.width);
-    let below = unrotated.bottom - margin_config.bottom_legend_extent();
+    let below = unrotated.bottom - reserved.bottom_legend_extent();
+    let shortest_names = shortest_names_margin(&display, plot_width, has_x_axis_label, &config.theme);
     if crate::helpers::rotated_labels_are_cut(&display, plot_width, below, has_x_axis_label, &config.theme) {
         margin_config.x_label_strategy_margin =
             crate::helpers::rotated_label_margin(&display, plot_width, &config.theme)
-                .min(unrotated.inner_height(config.height) * MOST_OF_PLOT_GIVEN_TO_COMBO_LABELS);
+                .min(
+                    (unrotated.inner_height(config.height) * MOST_OF_PLOT_GIVEN_TO_COMBO_LABELS)
+                        .max(shortest_names - below),
+                );
     }
+    let legend = LegendBlock::fitted(
+        config,
+        &names,
+        &colors,
+        legend_config,
+        &mut margin_config,
+        shortest_names,
+    )?;
+    let legend_reserve = legend.as_ref().map(|l| l.reserve()).unwrap_or_default();
     let mut margins = calculate_margins(&margin_config);
     let margin_bottom = margins.bottom - margin_config.bottom_legend_extent();
     let label_width = make_room_for_rotated_labels(&mut margins, &RotatedLabels {

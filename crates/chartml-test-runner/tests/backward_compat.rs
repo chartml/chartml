@@ -20,7 +20,9 @@
 //! verified in a browser, with no non-metric baseline affected. CHA-59 refreshed
 //! every titled non-metric baseline for the same reason: each chart now draws
 //! its title at the top of the SVG and the plot is shorter by the title band.
-//! Metric baselines are untouched.)
+//! Metric baselines are untouched. KYO-1055 refreshed eight baselines, six bar
+//! charts with long labels and two pies, whose bars or pie had less than half
+//! the height under the title; they now have half, and no other drawing moved.)
 //!
 //! On mismatch, the actual SVG is written to
 //! `target/backward-compat-diffs/<subdir>/<name>.svg` for inspection.

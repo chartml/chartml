@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Crowded charts** (bar, line, area, combined, scatter, pie): the marks keep
+  at least half the chart's height, which does not change. Room is taken from
+  the padding, then from legend rows (down to one), then from x labels (cut to
+  four letters), then the last legend row, then the labels altogether: a name
+  that cannot show one letter is not drawn. An x axis title stays. A pie gives
+  up its padding and extra legend rows before it shrinks. Charts that are not
+  crowded draw as before. `chartml-core` gains `LegendBlock::fitted`,
+  `margins::X_AXIS_TITLE_ROW` and two `MarginConfig` fields,
+  `top_padding_given` and `bottom_padding_given`; code that builds
+  `MarginConfig` without `..Default::default()` must add them.
 - **`chartml-chart-metric`**: a number too long for its card is drawn smaller,
   down to 14px, instead of being cut off; a card too narrow for that breaks it.
   A number that fits draws as before. The card is now a CSS size container, and

@@ -11,7 +11,7 @@ use chartml_core::layout::labels::TextMetrics;
 use chartml_core::layout::legend::{LegendBlock, LegendConfig};
 
 
-use crate::helpers::{make_room_for_rotated_labels, RotatedLabels, cartesian_grid, point_data_labels, LegendMark, emit_zero_line_if_crosses, format_value, generate_annotations, generate_x_axis, generate_y_axis_numeric, generate_y_axis_numeric_right, get_color_field, get_field_name, get_x_format, get_y_format, offset_element};
+use crate::helpers::{make_room_for_rotated_labels, shortest_names_margin, RotatedLabels, cartesian_grid, point_data_labels, LegendMark, emit_zero_line_if_crosses, format_value, generate_annotations, generate_x_axis, generate_y_axis_numeric, generate_y_axis_numeric_right, get_color_field, get_field_name, get_x_format, get_y_format, offset_element};
 
 pub fn render_line(data: &DataTable, config: &ChartConfig) -> Result<ChartElement, ChartError> {
     use chartml_core::spec::{FieldRef, FieldRefItem, FieldSpec};
@@ -114,8 +114,7 @@ pub fn render_line(data: &DataTable, config: &ChartConfig) -> Result<ChartElemen
         None => vec![],
     };
 
-    // Lay out the legend first so the margins keep room for it, from the
-    // same entries it draws: one per field that draws a line (range marks
+    // The legend's entries, the same it draws: one per field that draws a line (range marks
     // render as shaded bands and fields without a value draw nothing), in
     // the field's colour; or one per colour series.
     let (legend_names, legend_colors): (Vec<String>, Vec<String>) = if is_multi_field {
@@ -135,9 +134,6 @@ pub fn render_line(data: &DataTable, config: &ChartConfig) -> Result<ChartElemen
     } else {
         (vec![], vec![])
     };
-    let legend = LegendBlock::for_series(config, &legend_names, &legend_colors, LegendConfig::for_theme(&config.theme))?;
-    let legend_reserve = legend.as_ref().map(|l| l.reserve()).unwrap_or_default();
-
     let has_y_axis_label = config.visualize.axes.as_ref()
         .and_then(|a| a.left.as_ref())
         .and_then(|a| a.label.as_ref())
@@ -158,7 +154,16 @@ pub fn render_line(data: &DataTable, config: &ChartConfig) -> Result<ChartElemen
         axis_label_metrics: TextMetrics::from_theme_axis_label(&config.theme),
         ..Default::default()
     };
-    legend_reserve.apply_to(&mut margin_config);
+    let plot_estimate = calculate_margins(&margin_config).inner_width(config.width);
+    let legend = LegendBlock::fitted(
+        config,
+        &legend_names,
+        &legend_colors,
+        LegendConfig::for_theme(&config.theme),
+        &mut margin_config,
+        shortest_names_margin(&formatted_for_strategy, plot_estimate, has_x_axis_label, &config.theme),
+    )?;
+    let legend_reserve = legend.as_ref().map(|l| l.reserve()).unwrap_or_default();
     let mut margins = calculate_margins(&margin_config);
     let margin_bottom = margins.bottom - margin_config.bottom_legend_extent();
     let label_width = make_room_for_rotated_labels(&mut margins, &RotatedLabels {

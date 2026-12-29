@@ -1027,12 +1027,12 @@ fonts:
 - `colors` - Array of color values for multi-series charts (12-color system with automatic fallback)
 - Colour values (in `colors` and every other `color` field) must be a hex colour, `rgb()`/`rgba()`, `hsl()`/`hsla()`, a CSS colour name, or a same-document reference such as `url(#my-gradient)`. External `url(...)`, `javascript:` and `data:` values fail the render with an error naming the field; they are never replaced by a default.
 - `grid` - Grid line configuration (x/y visibility, color, opacity, dashArray)
-- `height` - Default chart height in pixels
+- `height` - Default chart height in pixels. The chart is this tall whatever its labels and legend need
 - `showDots` - Show dots on line charts (boolean, default `true`; `false` draws no point markers)
 - `strokeWidth` - Line thickness in pixels for line paths and area outlines (number, 0 or more)
 - `legend` - Legend configuration:
   - `position` - `top`, `right`, `bottom` (default), `left` or `none` (no legend, and no room kept for one)
-  - `orientation` - `horizontal` (items side by side, wrapping onto up to three rows) or `vertical` (one item per row). Defaults to `vertical` at the left or right and `horizontal` at the top or bottom. A left or right legend takes at most 30% of the chart width; longer labels end in an ellipsis.
+  - `orientation` - `horizontal` (items side by side, wrapping onto up to three rows) or `vertical` (one item per row). Defaults to `vertical` at the left or right and `horizontal` at the top or bottom. A left or right legend takes at most 30% of the chart width; longer labels end in an ellipsis. In a short or crowded chart the marks keep at least half the height: a top or bottom legend gets fewer rows, x axis labels are cut, and if that is not enough the legend is left out.
   - Any other value fails the render with an error naming the field.
 
 **Inline style properties** (accepted in an inline `style` on a chart, in `visualize.style`, or in a Config; not in a Style component). The engine reads them from `visualize.style`:
