@@ -303,3 +303,44 @@ async fn an_inline_source_with_no_rows_key_is_an_error() {
     let error = render_async(yaml).await.expect_err("a source with no data drew");
     assert!(error.contains("no inline `rows`"), "{error}");
 }
+
+/// The built-in aggregate, with no transform engine: a metric of `n` over no rows.
+fn built_in_metric(measure: &str) -> String {
+    format!(
+        "type: chart\nversion: 1\ntitle: Sales\ndata:\n  provider: inline\n  rows: []\ntransform:\n  aggregate:\n    measures:\n      - {{ column: value, aggregation: {measure}, name: n }}\nvisualize:\n  type: metric\n  value: n\n"
+    )
+}
+
+/// The SVG of `yaml` through the synchronous and the asynchronous path of a
+/// `ChartML` with no transform engine.
+async fn render_without_an_engine(yaml: &str) -> [String; 2] {
+    let mut chartml = ChartML::new();
+    chartml.register_renderer("metric", MetricRenderer::new());
+    let element = chartml.render_from_yaml(yaml).expect("sync render");
+    let opts = RenderOptions::default();
+    let fetched = chartml.fetch(yaml, &opts).await.expect("fetch");
+    let prepared = chartml.transform(fetched, &opts).await.expect("transform");
+    [
+        element_to_svg(&element, 800.0, 400.0),
+        chartml.render_prepared_to_svg(&prepared, &opts).expect("async render"),
+    ]
+}
+
+#[tokio::test]
+async fn a_metric_counting_no_rows_shows_zero() {
+    for aggregation in ["count", "countDistinct"] {
+        for svg in render_without_an_engine(&built_in_metric(aggregation)).await {
+            assert_eq!(count(&svg, "0"), 1, "{aggregation}: {svg}");
+            assert_eq!(count(&svg, "No data"), 0, "{aggregation}: {svg}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_metric_summing_no_rows_shows_no_data() {
+    for aggregation in ["sum", "avg", "min", "max", "median"] {
+        for svg in render_without_an_engine(&built_in_metric(aggregation)).await {
+            assert_no_data(&svg, aggregation);
+        }
+    }
+}

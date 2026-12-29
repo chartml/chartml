@@ -1,6 +1,7 @@
 //! A transform whose result has no rows gives a table with its columns and no
 //! rows; it is not an error. A wrong column name still is.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arrow::array::RecordBatch;
@@ -9,6 +10,7 @@ use chartml_core::data::{DataTable, Row};
 use chartml_core::error::ChartError;
 use chartml_core::plugin::transform::{TransformContext, TransformMiddleware};
 use chartml_core::spec::TransformSpec;
+use chartml_core::{ChartML, RenderOptions};
 use chartml_datafusion::DataFusionTransform;
 use indexmap::IndexMap;
 use serde_json::{json, Value};
@@ -292,4 +294,96 @@ async fn a_count_over_unknown_columns_is_zero() {
         .await
         .expect("count");
     assert_eq!(data.get_f64(0, "n"), Some(0.0));
+}
+
+/// The result of the aggregate step `aggregate` over a source of `team` and
+/// `value` with no rows, from `chartml`'s engine: its rows by column name, or
+/// its error. The engines order columns differently, which no chart shows.
+async fn aggregated_by(chartml: &ChartML, aggregate: &Value) -> Result<Vec<BTreeMap<String, Option<f64>>>, String> {
+    let yaml = format!(
+        "type: chart\nversion: 1\ndata:\n  provider: inline\n  rows: []\n  columns: {{ team: string, value: number }}\ntransform:\n  aggregate: {aggregate}\nvisualize:\n  type: table\n"
+    );
+    let options = RenderOptions::default();
+    let fetched = chartml.fetch(&yaml, &options).await.map_err(|e| e.to_string())?;
+    let data = chartml
+        .transform(fetched, &options)
+        .await
+        .map_err(|e| e.to_string())?
+        .data;
+    let names = data.field_names();
+    Ok((0..data.num_rows())
+        .map(|row| {
+            names
+                .iter()
+                .map(|name| (name.clone(), data.get_f64(row, name)))
+                .collect()
+        })
+        .collect())
+}
+
+#[tokio::test]
+async fn both_engines_aggregate_no_rows_alike() {
+    let built_in = ChartML::new();
+    let mut datafusion = ChartML::new();
+    datafusion.register_transform(DataFusionTransform);
+    let measure = |aggregation: &str, name: &str| json!({ "column": "value", "aggregation": aggregation, "name": name });
+    let all = json!([
+        measure("count", "n"),
+        measure("countDistinct", "d"),
+        measure("sum", "s"),
+        measure("avg", "a"),
+        measure("min", "lo"),
+        measure("max", "hi"),
+        measure("median", "mid"),
+        { "name": "mean", "expression": "s / n" },
+    ]);
+    let filtered = |operator: &str, field: &str| {
+        json!({ "measures": all, "filters": { "rules": [{ "field": field, "operator": operator, "value": 0 }] } })
+    };
+    let rules = |combinator: &str, rules: Value| {
+        json!({ "measures": all, "filters": { "combinator": combinator, "rules": rules } })
+    };
+    let zero = |name: &str| (name.to_string(), Some(0.0));
+    let empty = ["s", "a", "lo", "hi", "mid", "mean"].map(|name| (name.to_string(), None));
+    let one_row = vec![[zero("n"), zero("d")].into_iter().chain(empty).collect::<BTreeMap<_, _>>()];
+    for (aggregate, rows) in [
+        (json!({ "measures": all }), one_row.clone()),
+        (json!({ "measures": all, "sort": [{ "field": "n" }], "limit": 1 }), one_row.clone()),
+        (json!({ "measures": all, "limit": 0 }), vec![]),
+        (filtered("=", "n"), one_row.clone()),
+        (filtered(">", "n"), vec![]),
+        (filtered(">", "s"), vec![]),
+        (filtered("!=", "s"), vec![]),
+        (json!({ "dimensions": ["team"], "measures": all }), vec![]),
+        (rules("and", json!([{ "field": "n", "operator": "between", "value": [1, 5] }])), vec![]),
+        (rules("and", json!([{ "field": "n", "operator": "between", "value": [0, 5] }])), one_row.clone()),
+        (rules("and", json!([{ "field": "n", "operator": "notIn", "value": [0] }])), vec![]),
+        (rules("and", json!([{ "field": "team", "operator": "=", "value": "a" }])), one_row.clone()),
+        (
+            rules("or", json!([
+                { "field": "team", "operator": "=", "value": "a" },
+                { "field": "n", "operator": ">", "value": 0 },
+            ])),
+            vec![],
+        ),
+        (
+            json!({ "measures": [measure("stddev", "sd"), measure("variance", "var"), measure("percentile90", "p")] }),
+            vec![["sd", "var", "p"].map(|name| (name.to_string(), None)).into_iter().collect()],
+        ),
+    ] {
+        for (engine, chartml) in [("built in", &built_in), ("DataFusion", &datafusion)] {
+            let result = aggregated_by(chartml, &aggregate).await;
+            assert_eq!(result.as_ref(), Ok(&rows), "{engine}: {aggregate}");
+        }
+    }
+    for aggregate in [
+        json!({ "measures": [{ "column": "nosuch", "aggregation": "count", "name": "n" }] }),
+        json!({ "dimensions": ["nosuch"], "measures": [measure("sum", "s")] }),
+    ] {
+        for (engine, chartml) in [("built in", &built_in), ("DataFusion", &datafusion)] {
+            let result = aggregated_by(chartml, &aggregate).await;
+            let message = result.expect_err(&format!("{engine}: {aggregate} succeeded"));
+            assert!(message.contains("nosuch"), "{engine}: {message}");
+        }
+    }
 }

@@ -20,6 +20,11 @@ pub(crate) fn apply_transforms_to_table(
     table: &DataTable,
     spec: &TransformSpec,
 ) -> Result<DataTable, ChartError> {
+    if let Some(agg) = &spec.aggregate {
+        if table.num_rows() == 0 {
+            check_source_columns(table, agg)?;
+        }
+    }
     let rows = apply_transforms(table.to_rows(), spec)?;
     if !rows.is_empty() {
         return DataTable::from_rows(&rows);
@@ -34,6 +39,32 @@ pub(crate) fn apply_transforms_to_table(
         _ => table.field_names(),
     };
     DataTable::from_rows_with_columns(&columns, &rows)
+}
+
+/// Fails when an aggregate over no rows names a column its input does not have.
+/// With no rows there is no value to show that the name is wrong. An input of
+/// which no column is known passes, and so does an expression.
+fn check_source_columns(table: &DataTable, spec: &AggregateSpec) -> Result<(), ChartError> {
+    let columns = table.field_names();
+    if columns.is_empty() {
+        return Ok(());
+    }
+    let dimensions = spec.dimensions.iter().map(dimension_column);
+    let measures = spec.measures.iter().filter_map(|m| m.column.as_deref());
+    for name in dimensions.chain(measures) {
+        if !name.contains(['(', '*']) && !table.has_field(name) {
+            return Err(ChartError::DataError(format!("column `{name}` not found")));
+        }
+    }
+    Ok(())
+}
+
+/// The input column a dimension reads.
+fn dimension_column(dimension: &Dimension) -> &str {
+    match dimension {
+        Dimension::Simple(name) => name,
+        Dimension::Detailed(spec) => &spec.column,
+    }
 }
 
 /// The column a dimension comes out as.
@@ -66,14 +97,7 @@ fn aggregate(data: &[Row], spec: &AggregateSpec) -> Result<Vec<Row>, ChartError>
     // 1. Extract dimension output names and source column names
     let dim_fields: Vec<String> = spec.dimensions.iter().map(dimension_name).collect();
 
-    let dim_columns: Vec<String> = spec
-        .dimensions
-        .iter()
-        .map(|d| match d {
-            Dimension::Simple(name) => name.clone(),
-            Dimension::Detailed(spec) => spec.column.clone(),
-        })
-        .collect();
+    let dim_columns: Vec<&str> = spec.dimensions.iter().map(dimension_column).collect();
 
     // 2. Group rows by dimension values, preserving first-occurrence order of group keys.
     let mut groups: HashMap<Vec<String>, Vec<&Row>> = HashMap::new();
@@ -88,6 +112,11 @@ fn aggregate(data: &[Row], spec: &AggregateSpec) -> Result<Vec<Row>, ChartError>
             key_order.push(key.clone());
         }
         groups.entry(key).or_default().push(row);
+    }
+    // As in SQL, measures with no dimensions give one row even over no rows.
+    if spec.dimensions.is_empty() && data.is_empty() {
+        key_order.push(Vec::new());
+        groups.insert(Vec::new(), Vec::new());
     }
 
     // 3. For each group, compute measures (in insertion order)
@@ -111,14 +140,12 @@ fn aggregate(data: &[Row], spec: &AggregateSpec) -> Result<Vec<Row>, ChartError>
                     compute_aggregation(rows, col, agg_fn)?
                 } else {
                     // No aggregation specified, take first value
-                    rows.first()
-                        .and_then(|r| get_f64(r, col))
-                        .unwrap_or(0.0)
+                    rows.first().map(|r| get_f64(r, col).unwrap_or(0.0))
                 }
             } else if let Some(ref expr) = measure.expression {
                 evaluate_expression(&out_row, expr)?
             } else {
-                0.0
+                Some(0.0)
             };
             out_row.insert(measure.name.clone(), serde_json::json!(value));
         }
@@ -128,7 +155,11 @@ fn aggregate(data: &[Row], spec: &AggregateSpec) -> Result<Vec<Row>, ChartError>
 
     // 4. Apply filters (if any)
     if let Some(ref filters) = spec.filters {
-        result = apply_filters(result, filters);
+        if data.is_empty() {
+            result.retain(|row| passes_over_no_rows(row, filters));
+        } else {
+            result = apply_filters(result, filters);
+        }
     }
 
     // 5. Apply sort (if any)
@@ -144,13 +175,23 @@ fn aggregate(data: &[Row], spec: &AggregateSpec) -> Result<Vec<Row>, ChartError>
     Ok(result)
 }
 
-fn compute_aggregation(rows: &[&Row], column: &str, agg: &str) -> Result<f64, ChartError> {
+/// The value of `agg` over a group. `None` is SQL's NULL: over no rows only the
+/// two counts have a value.
+fn compute_aggregation(rows: &[&Row], column: &str, agg: &str) -> Result<Option<f64>, ChartError> {
+    if rows.is_empty() {
+        return match agg {
+            "count" | "countDistinct" => Ok(Some(0.0)),
+            "sum" | "avg" | "min" | "max" | "median" | "stddev" | "variance" => Ok(None),
+            other if is_percentile(other) => Ok(None),
+            other => Err(unknown_aggregation(other)),
+        };
+    }
     let values: Vec<f64> = rows.iter().filter_map(|r| get_f64(r, column)).collect();
     if values.is_empty() {
-        return Ok(0.0);
+        return Ok(Some(0.0));
     }
 
-    Ok(match agg {
+    Ok(Some(match agg {
         "sum" => values.iter().sum(),
         "avg" => values.iter().sum::<f64>() / values.len() as f64,
         "count" => values.len() as f64,
@@ -173,18 +214,25 @@ fn compute_aggregation(rows: &[&Row], column: &str, agg: &str) -> Result<f64, Ch
                 sorted[mid]
             }
         }
-        other => {
-            return Err(ChartError::InvalidSpec(format!(
-                "Unknown aggregation: {}",
-                other
-            )))
-        }
-    })
+        other => return Err(unknown_aggregation(other)),
+    }))
+}
+
+/// `percentile50` and the like.
+fn is_percentile(agg: &str) -> bool {
+    agg.strip_prefix("percentile")
+        .is_some_and(|rank| rank.parse::<u32>().is_ok())
+}
+
+fn unknown_aggregation(agg: &str) -> ChartError {
+    ChartError::InvalidSpec(format!("Unknown aggregation: {}", agg))
 }
 
 /// Evaluate a simple arithmetic expression referencing fields already computed in the row.
 /// Supports: field_a / field_b, field_a * field_b, field_a + field_b, field_a - field_b
-fn evaluate_expression(row: &Row, expr: &str) -> Result<f64, ChartError> {
+/// An expression over an empty value is empty.
+fn evaluate_expression(row: &Row, expr: &str) -> Result<Option<f64>, ChartError> {
+    let empty = |name: &str| row.get(name) == Some(&serde_json::Value::Null);
     // Find the operator
     let operators = ['/', '*', '+', '-'];
     for op in &operators {
@@ -195,6 +243,9 @@ fn evaluate_expression(row: &Row, expr: &str) -> Result<f64, ChartError> {
             }
             let left_name = expr[..pos].trim();
             let right_name = expr[pos + 1..].trim();
+            if empty(left_name) || empty(right_name) {
+                return Ok(None);
+            }
 
             let left_val = get_f64(row, left_name).ok_or_else(|| {
                 ChartError::DataError(format!(
@@ -209,7 +260,7 @@ fn evaluate_expression(row: &Row, expr: &str) -> Result<f64, ChartError> {
                 ))
             })?;
 
-            return Ok(match op {
+            return Ok(Some(match op {
                 '+' => left_val + right_val,
                 '-' => left_val - right_val,
                 '*' => left_val * right_val,
@@ -221,12 +272,15 @@ fn evaluate_expression(row: &Row, expr: &str) -> Result<f64, ChartError> {
                     }
                 }
                 _ => unreachable!(),
-            });
+            }));
         }
     }
 
     // No operator found — try interpreting as a field reference
-    get_f64(row, expr.trim()).ok_or_else(|| {
+    if empty(expr.trim()) {
+        return Ok(None);
+    }
+    get_f64(row, expr.trim()).map(Some).ok_or_else(|| {
         ChartError::DataError(format!(
             "Cannot evaluate expression '{}': field not found",
             expr
@@ -248,6 +302,41 @@ fn apply_filters(data: Vec<Row>, filters: &FilterGroup) -> Vec<Row> {
             }
         })
         .collect()
+}
+
+/// Whether the one row of an aggregate over no rows passes `filters`, as in SQL.
+/// A rule on an input column chose among rows there are none of, so only the
+/// rules on the row's own values apply, and an empty value passes only `isNull`.
+fn passes_over_no_rows(row: &Row, filters: &FilterGroup) -> bool {
+    let mut results = filters
+        .rules
+        .iter()
+        .filter_map(|rule| row.get(&rule.field).map(|value| (rule, value)))
+        .map(|(rule, value)| {
+            let listed = rule.value.as_ref().and_then(|v| v.as_array());
+            match rule.operator.as_str() {
+                _ if value.is_null() => rule.operator == "isNull",
+                "notIn" => !listed.is_some_and(|list| list.iter().any(|v| same_value(value, v))),
+                "between" => match listed.map(Vec::as_slice) {
+                    Some([low, high]) => {
+                        compare_values(Some(value), Some(low), |a, b| a >= b)
+                            && compare_values(Some(value), Some(high), |a, b| a <= b)
+                    }
+                    _ => true,
+                },
+                // A number holds no text.
+                "startsWith" | "endsWith" => false,
+                _ => eval_filter_rule(row, rule),
+            }
+        })
+        .peekable();
+    if results.peek().is_none() {
+        true
+    } else if filters.combinator.as_deref() == Some("or") {
+        results.any(|passes| passes)
+    } else {
+        results.all(|passes| passes)
+    }
 }
 
 fn eval_filter_rule(row: &Row, rule: &FilterRule) -> bool {

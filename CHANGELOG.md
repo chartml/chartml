@@ -48,6 +48,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   showed.
 - A `variance` aggregation run by DataFusion computes the sample variance
   instead of failing.
+- The built-in aggregate gives one row for measures with no dimensions over no
+  rows, as SQL does: `count` and `countDistinct` are 0 and every other
+  aggregation is empty. A column it names that such a source does not have is
+  an error.
 - A SQL, aggregate or forecast step whose result has no rows now succeeds and
   keeps its columns, instead of failing.
 - A synchronous render of a source that has to be fetched now says so, and an
