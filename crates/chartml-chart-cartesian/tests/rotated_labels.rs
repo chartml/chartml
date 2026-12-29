@@ -169,3 +169,19 @@ fn a_short_combined_chart_keeps_three_quarters_of_its_plot() {
         }
     }
 }
+
+/// Labels that turn but already fit under the axis take no room from the plot.
+#[test]
+fn a_combined_chart_whose_labels_fit_keeps_its_plot() {
+    let short: Vec<String> = (0..12).map(|i| format!("Rg {i:02}")).collect();
+    let level: Vec<String> = ["A", "B", "C", "D"].map(String::from).to_vec();
+    for (yaml, without) in [
+        (spec("combo", &short, 400.0), spec("combo", &level, 400.0)),
+        (second_axis(&short, 400.0), second_axis(&level, 400.0)),
+    ] {
+        let drawn = draw(&yaml, 400.0);
+        assert_eq!(labels_of(&drawn), short, "the labels turn and are whole");
+        let (plot, whole) = (plot_height(&drawn), plot_height(&draw(&without, 400.0)));
+        assert!((plot - whole).abs() < 1e-6, "plot {plot} of {whole}");
+    }
+}

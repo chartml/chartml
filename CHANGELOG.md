@@ -25,7 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   keeps the room below the axis that bar, line and area charts keep, so its
   labels are no longer cut to a few letters. Its plot is shorter by that much,
   but never by more than a quarter: in a short chart the labels are cut to the
-  room that leaves. With unrotated labels it draws as before.
+  room that leaves. A chart whose labels were not cut draws as before.
 
 ## [6.2.0] - 2026-12-26
 

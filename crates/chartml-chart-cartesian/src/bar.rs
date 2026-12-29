@@ -1534,14 +1534,19 @@ fn render_combo(
     };
     let legend_reserve = legend.as_ref().map(|l| l.reserve()).unwrap_or_default();
     legend_reserve.apply_to(&mut margin_config);
-    // Room below the axis for rotated labels, decided for the plot width the
-    // side margins leave. It takes at most a quarter of the plot height the
-    // chart has without it; labels that do not fit are cut to the room.
+    // Labels that turn and would be cut get more room below the axis, decided
+    // for the plot width the side margins leave. It takes at most a quarter of
+    // the plot height the chart has without it; labels that do not fit even
+    // then are cut to the room.
     let display = crate::helpers::format_display_labels(&categories, x_format.as_deref());
     let unrotated = calculate_margins(&margin_config);
-    let wanted = crate::helpers::rotated_label_margin(&display, unrotated.inner_width(config.width), &config.theme);
-    margin_config.x_label_strategy_margin =
-        wanted.min(unrotated.inner_height(config.height) * MOST_OF_PLOT_GIVEN_TO_COMBO_LABELS);
+    let plot_width = unrotated.inner_width(config.width);
+    let below = unrotated.bottom - margin_config.bottom_legend_extent();
+    if crate::helpers::rotated_labels_are_cut(&display, plot_width, below, has_x_axis_label, &config.theme) {
+        margin_config.x_label_strategy_margin =
+            crate::helpers::rotated_label_margin(&display, plot_width, &config.theme)
+                .min(unrotated.inner_height(config.height) * MOST_OF_PLOT_GIVEN_TO_COMBO_LABELS);
+    }
     let mut margins = calculate_margins(&margin_config);
     let margin_bottom = margins.bottom - margin_config.bottom_legend_extent();
     let label_width = make_room_for_rotated_labels(&mut margins, &RotatedLabels {

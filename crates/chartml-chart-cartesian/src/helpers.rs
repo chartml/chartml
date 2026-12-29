@@ -434,6 +434,29 @@ pub(crate) fn rotated_label_margin(labels: &[String], plot_width: f64, theme: &T
     }
 }
 
+/// Whether labels turned in a plot `plot_width` wide would be cut with
+/// `margin_bottom` between the x axis line and the SVG's bottom edge.
+pub(crate) fn rotated_labels_are_cut(
+    labels: &[String],
+    plot_width: f64,
+    margin_bottom: f64,
+    has_axis_title: bool,
+    theme: &Theme,
+) -> bool {
+    let config = x_label_config(theme);
+    let LabelStrategy::Rotated { skip_factor, .. } =
+        LabelStrategy::determine(labels, plot_width, &config)
+    else {
+        return false;
+    };
+    let longest = rotated_label_max_length(f64::INFINITY, margin_bottom, has_axis_title, &config.text_metrics);
+    labels
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| rotated_label_is_shown(*i, skip_factor))
+        .any(|(_, label)| measure_text(label, &config.text_metrics) > longest)
+}
+
 /// What [`make_room_for_rotated_labels`] needs to know about an x axis.
 pub(crate) struct RotatedLabels<'a> {
     pub chart_width: f64,
