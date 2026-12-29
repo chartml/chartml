@@ -46,6 +46,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   so a computed `2.0` equals a written `2`. A chart filtered on a computed
   number may now show rows it wrongly left out, or leave out rows it wrongly
   showed.
+- A `variance` aggregation run by DataFusion computes the sample variance
+  instead of failing.
 - A SQL, aggregate or forecast step whose result has no rows now succeeds and
   keeps its columns, instead of failing.
 - A synchronous render of a source that has to be fetched now says so, and an
