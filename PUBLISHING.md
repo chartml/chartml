@@ -223,7 +223,7 @@ before tagging:
    `cargo semver-checks -p <crate>` for each published crate (it compares with
    the latest version on crates.io; add `--baseline-version X.Y.Z` to name one).
    It lists every breaking item. It does not report a field whose type changed,
-   so read the CHANGELOG for those.
+   so look for those in the diff.
 2. Move the CHANGELOG's Unreleased entries under the new version.
 3. Commit the version bumps, the CHANGELOG and the regenerated `Cargo.lock`,
    then run `bash scripts/check-crates-package.sh`.
