@@ -569,7 +569,7 @@ checksum = "613afe47fcd5fac7ccf1db93babcb082c5994d996f20b8b159f2ad1658eb5724"
 
 [[package]]
 name = "chartml-chart-cartesian"
-version = "6.0.0"
+version = "6.3.0"
 dependencies = [
  "chartml-core",
  "indexmap",
@@ -579,7 +579,7 @@ dependencies = [
 
 [[package]]
 name = "chartml-chart-metric"
-version = "6.0.0"
+version = "6.3.0"
 dependencies = [
  "chartml-core",
  "serde_json",
@@ -588,7 +588,7 @@ dependencies = [
 
 [[package]]
 name = "chartml-chart-pie"
-version = "6.0.0"
+version = "6.3.0"
 dependencies = [
  "chartml-core",
  "serde_json",
@@ -597,7 +597,7 @@ dependencies = [
 
 [[package]]
 name = "chartml-chart-scatter"
-version = "6.0.0"
+version = "6.3.0"
 dependencies = [
  "chartml-core",
  "serde_json",
@@ -615,7 +615,7 @@ dependencies = [
 
 [[package]]
 name = "chartml-core"
-version = "6.2.0"
+version = "6.3.0"
 dependencies = [
  "arrow",
  "async-trait",
@@ -645,7 +645,7 @@ dependencies = [
 
 [[package]]
 name = "chartml-datafusion"
-version = "6.2.1"
+version = "6.3.0"
 dependencies = [
  "arrow",
  "async-trait",
@@ -703,7 +703,7 @@ dependencies = [
 
 [[package]]
 name = "chartml-leptos"
-version = "6.2.0"
+version = "6.3.0"
 dependencies = [
  "async-trait",
  "chartml-chart-cartesian",
