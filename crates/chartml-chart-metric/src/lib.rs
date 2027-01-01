@@ -87,18 +87,53 @@ fn longest_word_em(text: &str) -> f64 {
     f64::from(hundredths) * 1.05 / 100.0
 }
 
+/// The width of `c` in hundredths of the font size in DejaVu Sans Bold or
+/// Verdana Bold, the wide fonts a host may set, rounded up.
+fn wide_char_width(c: char) -> u32 {
+    match c {
+        '0'..='9' | '$' | '£' | '¥' | '€' | '₹' | '¢' => 72,
+        ' ' | '.' | ',' | ':' => 38,
+        '-' => 46,
+        '+' | '=' | '<' | '>' | '~' | '−' => 84,
+        '%' => 128,
+        _ => {
+            let width = char_width(c);
+            // A character counted as a whole em is already as wide as it gets.
+            if width >= 100 { width } else { width * 5 / 4 }
+        }
+    }
+}
+
+/// The width in em of the longest part of `text` that cannot break, in a wide
+/// font.
+fn longest_wide_word_em(text: &str) -> f64 {
+    let hundredths = text
+        .split(' ')
+        .map(|word| word.chars().map(wide_char_width).sum::<u32>())
+        .max()
+        .unwrap_or(0);
+    f64::from(hundredths) / 100.0
+}
+
 /// The CSS size of the value: the layout's (or the host's
 /// `--chartml-metric-value-size`) while the value fits the card and its
 /// padding, and otherwise the size at which it fits between the padding.
 /// The card is the size container `cqi` reads.
-fn value_font_size(layout: &Layout, em: f64) -> String {
+///
+/// The value takes the host's font, which is not known here. In a wide one it
+/// may reach to the edges of the card, so the size is also held to what keeps
+/// it inside them there; that leaves a value that has room to spare alone.
+fn value_font_size(layout: &Layout, text: &str) -> String {
     let size = format!("var(--chartml-metric-value-size, {}px)", layout.value_font_px);
     let padding = layout.padding();
+    let em = longest_word_em(text);
+    let wide = longest_wide_word_em(text);
+    let card = format!("100cqi + {padding} + {padding}");
     // `clamp(a, huge, b)` is `b`, and `clamp(a, negative, b)` is `a`: the
     // middle term picks between the two on whether the value fits.
     format!(
-        "max({SMALLEST_VALUE_PX}px, clamp(min({size}, calc(100cqi / {em:.3})), \
-         calc((100cqi + {padding} - {size} * {em:.3}) * 1000), {size}))"
+        "max({SMALLEST_VALUE_PX}px, clamp(min({size}, calc(100cqi / {em:.3}), calc(({card}) / {wide:.3})), \
+         min(calc((100cqi + {padding} - {size} * {em:.3}) * 1000), calc(({card} - {size} * {wide:.3}) * 1000)), {size}))"
     )
 }
 
@@ -263,6 +298,10 @@ fn title_style(theme: &Theme) -> TitleStyle {
 /// paints and HTML it does not.
 fn empty_card(config: &ChartConfig, value_field: &str) -> ChartElement {
     let mut card = no_data::element(config);
+    // Lets the stylesheet shrink it in a row as the card with a value shrinks.
+    if let ChartElement::Svg { class, .. } = &mut card {
+        class.push_str(" chartml-metric-empty");
+    }
     let (label, label_is_title) = card_label(config, value_field);
     if label.is_empty() {
         return card;
@@ -460,17 +499,16 @@ fn card(data: &DataTable, config: &ChartConfig, value_field: &str) -> ChartEleme
     });
 
     // Value
-    let em = longest_word_em(&formatted_value);
     let mut value_style = HashMap::from([
-            ("font-size".to_string(), value_font_size(layout, em)),
+            ("font-size".to_string(), value_font_size(layout, &formatted_value)),
             ("font-weight".to_string(), "bold".to_string()),
             ("color".to_string(), format!("var(--chartml-text, {})", config.theme.text)),
             ("grid-row".to_string(), "value".to_string()),
             ("grid-column".to_string(), "1".to_string()),
-            // As wide as the number, out into half the padding on each
-            // side, which is as far as the size above lets it reach.
+            // As wide as the number, out into the padding, which is as far
+            // as the size above lets it reach in a wide font.
             ("width".to_string(), "max-content".to_string()),
-            ("max-width".to_string(), format!("calc(100% + {})", layout.padding())),
+            ("max-width".to_string(), format!("calc(100% + {0} + {0})", layout.padding())),
             ("justify-self".to_string(), "center".to_string()),
             ("align-self".to_string(), "center".to_string()),
             ("text-align".to_string(), "center".to_string()),
@@ -559,6 +597,17 @@ fn card(data: &DataTable, config: &ChartConfig, value_field: &str) -> ChartEleme
             ("padding".to_string(), layout.padding()),
             // What the value's size is measured against.
             ("container-type".to_string(), "inline-size".to_string()),
+            // A size container has no width of its own, so in a parent sized
+            // by its content (a flex row, an inline block) it would collapse
+            // to its padding. It fills its parent, as the SVG of a card with
+            // no value does, and asks for the chart's width where the parent
+            // asks it.
+            ("width".to_string(), "100%".to_string()),
+            ("min-width".to_string(), "0".to_string()),
+            (
+                "contain-intrinsic-inline-size".to_string(),
+                format!("calc({}px - {1} - {1})", config.width, layout.padding()),
+            ),
             ("height".to_string(), "100%".to_string()),
             ("box-sizing".to_string(), "border-box".to_string()),
         ]),
@@ -1319,7 +1368,7 @@ mod tests {
                         column, "1",
                         "{case}: {class} must sit in the single explicit column",
                     );
-                    // The value may also use half the card's padding on each side.
+                    // The value may also use the card's padding on each side.
                     let cap = if class == "chartml-metric-value" {
                         "calc(100% + var(--chartml-metric-card-padding, "
                     } else {
@@ -1500,9 +1549,12 @@ mod tests {
         assert!(size.starts_with("max(14px, clamp(min(var(--chartml-metric-value-size, 36px), calc(100cqi / "), "{size}");
         assert!(size.contains("var(--chartml-metric-card-padding, 20px)"), "{size}");
         assert_eq!(value["overflow-wrap"], "anywhere");
-        // Only past the width the size allows: half the padding on each side.
+        // Only past the width the size allows: the padding on each side.
         assert_eq!(value["width"], "max-content");
-        assert_eq!(value["max-width"], "calc(100% + var(--chartml-metric-card-padding, 20px))");
+        assert_eq!(
+            value["max-width"],
+            "calc(100% + var(--chartml-metric-card-padding, 20px) + var(--chartml-metric-card-padding, 20px))"
+        );
     }
 
     #[test]

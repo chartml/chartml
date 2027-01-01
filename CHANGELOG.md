@@ -86,12 +86,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `layout::labels::format_axis_value`.
 - **`chartml-chart-metric`**: a number too long for its card is drawn smaller,
   down to 14px, instead of being cut off; a card too narrow for that breaks it.
-  A number that fits draws as before. A card with a value is now a CSS size
-  container, and reads `--chartml-metric-value-size` and
-  `--chartml-metric-card-padding` with the previous sizes as defaults; with
-  `chartml.css` loaded, the label of a card with no value moves with the padding
-  variable too: a host that restyled either property with
-  `!important` should set the variable instead.
+  A number that fits with room to spare draws as before; one within a few
+  pixels of the padding may be a little smaller, so that it is not split in a
+  wide host font such as DejaVu Sans or Verdana. The card keeps its width in a
+  parent sized by its content, such as a flex row. A card with a value is now a
+  CSS size container that sets `width` and `min-width` inline, so a host that
+  restyles either needs `!important`. It reads `--chartml-metric-value-size` and
+  `--chartml-metric-card-padding` with the previous sizes as defaults: a host
+  that restyled either property with `!important` should set the variable
+  instead. With `chartml.css` loaded, the label of a card with no value moves
+  with the padding variable too.
 - **`chartml-chart-cartesian`**: the first rotated labels of an x axis are no
   longer cut off at the chart's left edge. When they would be, the left margin
   is widened to hold them and the plot is narrower by that much, but never by

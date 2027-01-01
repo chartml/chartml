@@ -39,6 +39,9 @@ humantime = "2"
 # resolver expects.
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
 wasm-bindgen-test = "0.3"
+# The metric layout tests in `chart_provider_test.rs` read computed styles and
+# the boxes of a value's text.
+web-sys = { version = "0.3", features = ["CssStyleDeclaration", "DomRectList", "Range", "Window"] }
 # `chart_provider_test.rs` mounts the real component through
 # `leptos::mount::mount_to`. Leptos compiles effects (`Effect::new`) as
 # no-ops unless its `csr` feature enables `reactive_graph/effects`, so the

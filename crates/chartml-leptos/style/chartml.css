@@ -33,6 +33,8 @@ text.chartml-metric-label:not(.explicit-paint) { fill: var(--chartml-text-second
  * a card with a value. */
 text.chartml-metric-label-standard { transform: translateY(calc(var(--chartml-metric-card-padding, 20px) - 20px)); }
 text.chartml-metric-label-compact { transform: translateY(calc(var(--chartml-metric-card-padding, 8px) - 8px)); }
+/* A metric card with no value shrinks in a row as a card with a value does. */
+svg.chartml-metric-empty { min-width: 0; }
 .chart-title { color: var(--chartml-text-strong, #1f2937); }
 .chartml-line-dot,
 .chartml-area-dot { stroke: var(--chartml-bg, #ffffff); }

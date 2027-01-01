@@ -441,3 +441,8 @@ text.chartml-metric-label-standard {
 text.chartml-metric-label-compact {
   transform: translateY(calc(var(--chartml-metric-card-padding, 8px) - 8px));
 }
+
+/* A metric card with no value shrinks in a row as a card with a value does. */
+svg.chartml-metric-empty {
+  min-width: 0;
+}
