@@ -30,6 +30,7 @@ impl Default for Margins {
 }
 
 /// Configuration for margin calculation.
+#[derive(Clone)]
 pub struct MarginConfig {
     pub has_title: bool,
     pub has_x_axis_label: bool,
@@ -42,6 +43,13 @@ pub struct MarginConfig {
     /// Height of a legend at the top (0.0 when none). The plot starts below
     /// it and a [`LEGEND_GAP`](super::legend::LEGEND_GAP).
     pub legend_top_height: f64,
+    /// Top padding a crowded chart gives up to its marks and names.
+    pub top_padding_given: f64,
+    /// Data labels are drawn above the marks, in the top padding: a crowded
+    /// chart then keeps it.
+    pub labels_above_marks: bool,
+    /// Padding below the x axis a crowded chart gives up to its marks.
+    pub bottom_padding_given: f64,
     /// Width of a legend at the left (0.0 when none). The y axis starts to
     /// its right, with a [`LEGEND_GAP`](super::legend::LEGEND_GAP) either side.
     pub legend_left_width: f64,
@@ -83,6 +91,9 @@ impl Default for MarginConfig {
             has_right_axis: false,
             legend_height: 0.0,
             legend_top_height: 0.0,
+            top_padding_given: 0.0,
+            bottom_padding_given: 0.0,
+            labels_above_marks: false,
             legend_left_width: 0.0,
             legend_right_width: 0.0,
             y_tick_labels: Vec::new(),
@@ -96,6 +107,9 @@ impl Default for MarginConfig {
         }
     }
 }
+
+/// The row below the x axis an axis title takes.
+pub const X_AXIS_TITLE_ROW: f64 = 20.0;
 
 /// Calculate chart margins based on configuration.
 ///
@@ -111,7 +125,7 @@ pub fn calculate_margins(config: &MarginConfig) -> Margins {
     use super::labels::measure_text;
 
     // Top margin — matches JS d3CartesianChart.js marginTop=20 (the title takes no margin of its own)
-    let top = 20.0 + side_extent(config.legend_top_height, 1.0);
+    let top = 20.0 - config.top_padding_given + side_extent(config.legend_top_height, 1.0);
 
     // Left margin: based on Y-axis tick label widths
     let max_y_label_width = config.y_tick_labels.iter()
@@ -167,9 +181,9 @@ pub fn calculate_margins(config: &MarginConfig) -> Margins {
     } else {
         40.0
     };
-    let bottom = base_bottom
+    let bottom = base_bottom - config.bottom_padding_given
         + config.x_label_strategy_margin
-        + if config.has_x_axis_label { 20.0 } else { 0.0 }
+        + if config.has_x_axis_label { X_AXIS_TITLE_ROW } else { 0.0 }
         + config.bottom_legend_extent();
 
     Margins { top, right, bottom, left }

@@ -1,3 +1,4 @@
+use crate::lookup::{first_rows, first_values, in_category_order, positions};
 use chartml_core::data::DataTable;
 use chartml_core::element::{ChartElement, ElementData, Transform, ViewBox};
 use chartml_core::error::ChartError;
@@ -8,10 +9,10 @@ use chartml_core::plugin::ChartConfig;
 use chartml_core::scales::{ScaleBand, ScaleLinear};
 use chartml_core::shapes::AreaGenerator;
 
-use chartml_core::layout::labels::{LabelStrategy, LabelStrategyConfig, TextMetrics};
+use chartml_core::layout::labels::TextMetrics;
 
 
-use crate::helpers::{cartesian_grid, emit_zero_line_if_crosses, generate_annotations, generate_x_axis, generate_y_axis_numeric, get_color_field, LegendMark, get_field_name, get_x_format, get_y_format, offset_element};
+use crate::helpers::{make_room_for_rotated_labels, shortest_names_margin, RotatedLabels, cartesian_grid, emit_zero_line_if_crosses, generate_annotations, generate_x_axis, generate_y_axis_numeric, get_color_field, LegendMark, get_field_name, get_x_format, get_y_format, offset_element};
 
 pub fn render_area(data: &DataTable, config: &ChartConfig) -> Result<ChartElement, ChartError> {
     // `style.fillOpacity` (0 to 1); area fills are 60% opaque by default.
@@ -38,14 +39,7 @@ pub fn render_area(data: &DataTable, config: &ChartConfig) -> Result<ChartElemen
     let estimated_width = config.width - 80.0;
     let x_format = get_x_format(config);
     let formatted_for_strategy = crate::helpers::format_display_labels(&categories, x_format.as_deref());
-    let x_strategy = LabelStrategy::determine(&formatted_for_strategy, estimated_width, &LabelStrategyConfig {
-        text_metrics: TextMetrics::from_theme_axis_label(&config.theme),
-        ..LabelStrategyConfig::default()
-    });
-    let x_extra_margin = match &x_strategy {
-        LabelStrategy::Rotated { margin, .. } => *margin,
-        _ => 0.0,
-    };
+    let x_extra_margin = crate::helpers::rotated_label_margin(&formatted_for_strategy, estimated_width, &config.theme);
 
     // Step 1b: Pre-compute domain for left margin estimation (matches JS two-pass approach).
     let prelim_values: Vec<f64> = (0..data.num_rows()).filter_map(|i| data.get_f64(i, &value_field)).collect();
@@ -74,17 +68,6 @@ pub fn render_area(data: &DataTable, config: &ChartConfig) -> Result<ChartElemen
     let area_prelim_domain = if drawn_normalized { (0.0, 1.0) } else { (prelim_nice_min, prelim_nice_max) };
     let area_prelim_labels = crate::helpers::y_axis_tick_labels(area_prelim_domain, area_prelim_fmt);
 
-    // Lay out the legend first so the margins keep room for it.
-    let legend = match color_field {
-        Some(ref color_f) => LegendBlock::for_series(
-            config,
-            &data.unique_values(color_f),
-            &config.colors,
-            LegendConfig::for_theme(&config.theme),
-        )?,
-        None => None,
-    };
-
     // Step 2: Calculate margins including rotation
     let has_x_axis_label = config.visualize.axes.as_ref()
         .and_then(|a| a.x.as_ref())
@@ -104,10 +87,24 @@ pub fn render_area(data: &DataTable, config: &ChartConfig) -> Result<ChartElemen
         axis_label_metrics: TextMetrics::from_theme_axis_label(&config.theme),
         ..Default::default()
     };
-    if let Some(ref legend) = legend {
-        legend.reserve().apply_to(&mut margin_config);
-    }
-    let margins = calculate_margins(&margin_config);
+    let series = color_field.as_ref().map(|field| data.unique_values(field)).unwrap_or_default();
+    let plot_estimate = calculate_margins(&margin_config).inner_width(config.width);
+    let legend = LegendBlock::fitted(
+        config,
+        &series,
+        &config.colors,
+        LegendConfig::for_theme(&config.theme),
+        &mut margin_config,
+        shortest_names_margin(&formatted_for_strategy, plot_estimate, has_x_axis_label, &config.theme),
+    )?;
+    let mut margins = calculate_margins(&margin_config);
+    let label_width = make_room_for_rotated_labels(&mut margins, &RotatedLabels {
+        chart_width: config.width,
+        categories: &categories,
+        labels: &formatted_for_strategy,
+        margin_config: &margin_config,
+        theme: &config.theme,
+    });
 
     let inner_width = margins.inner_width(config.width);
     let inner_height = margins.inner_height(config.height);
@@ -135,23 +132,13 @@ pub fn render_area(data: &DataTable, config: &ChartConfig) -> Result<ChartElemen
             // Build values matrix for stacking
             let mut values_matrix: Vec<Vec<f64>> = Vec::new();
             for series in &series_names {
-                let series_data = groups.get(series);
+                let series_values = groups
+                    .get(series)
+                    .map(|sd| first_values(sd, &category_field, &value_field))
+                    .unwrap_or_default();
                 let mut series_vals = Vec::new();
                 for cat in &categories {
-                    let val = series_data
-                        .map(|sd| {
-                            (0..sd.num_rows())
-                                .find_map(|i| {
-                                    if sd.get_string(i, &category_field).as_deref() == Some(cat.as_str()) {
-                                        sd.get_f64(i, &value_field)
-                                    } else {
-                                        None
-                                    }
-                                })
-                                .unwrap_or(0.0)
-                        })
-                        .unwrap_or(0.0);
-                    series_vals.push(val);
+                    series_vals.push(series_values.get(cat).copied().unwrap_or(0.0));
                 }
                 values_matrix.push(series_vals);
             }
@@ -162,6 +149,10 @@ pub fn render_area(data: &DataTable, config: &ChartConfig) -> Result<ChartElemen
                 StackLayout::new()
             };
             let stacked_points = stack.layout(&categories, &series_names, &values_matrix);
+            let points_by_place: std::collections::HashMap<(&str, &str), _> = stacked_points
+                .iter()
+                .map(|p| ((p.key.as_str(), p.series.as_str()), p))
+                .collect();
 
             // For normalized mode, the stack values are 0-1; Y-axis domain is 0-1
             // with ".0%" format (NumberFormatter multiplies by 100 and appends %).
@@ -188,10 +179,8 @@ pub fn render_area(data: &DataTable, config: &ChartConfig) -> Result<ChartElemen
                 let mut dot_data: Vec<(String, f64, f64)> = Vec::new(); // (category, y1_value, y1_pixel)
 
                 for cat in &categories {
-                    let point = match stacked_points.iter().find(|p| {
-                        p.key == *cat && p.series == *series_name
-                    }) {
-                        Some(p) => p,
+                    let point = match points_by_place.get(&(cat.as_str(), series_name.as_str())) {
+                        Some(&p) => p,
                         None => continue,
                     };
                     let x = match band.map(cat) {
@@ -258,7 +247,7 @@ pub fn render_area(data: &DataTable, config: &ChartConfig) -> Result<ChartElemen
                     display_label_overrides: None,
                     range: (0.0, inner_width),
                     y_position: margins.top + inner_height,
-                    available_width: inner_width,
+                    available_width: label_width,
                     x_format: x_format.as_deref(),
                     chart_height: Some(inner_height),
                     grid: &grid,
@@ -326,6 +315,7 @@ pub fn render_area(data: &DataTable, config: &ChartConfig) -> Result<ChartElemen
             y_domain_max = value_max;
             let baseline = linear.map(0.0);
 
+            let category_positions = positions(&categories);
             for (series_idx, series_name) in series_names.iter().enumerate() {
                 let series_data = match groups.get(series_name) {
                     Some(d) => d,
@@ -334,14 +324,9 @@ pub fn render_area(data: &DataTable, config: &ChartConfig) -> Result<ChartElemen
 
                 let mut points: Vec<(f64, f64, f64)> = Vec::new();
                 let mut dot_data: Vec<(String, f64)> = Vec::new();
+                let series_rows = first_rows(series_data, &category_field);
 
-                for cat in &categories {
-                    let row_i = match (0..series_data.num_rows()).find(|&i| {
-                        series_data.get_string(i, &category_field).as_deref() == Some(cat.as_str())
-                    }) {
-                        Some(i) => i,
-                        None => continue,
-                    };
+                for (cat, row_i) in in_category_order(&series_rows, &category_positions) {
                     let val = match series_data.get_f64(row_i, &value_field) {
                         Some(v) => v,
                         None => continue,
@@ -352,7 +337,7 @@ pub fn render_area(data: &DataTable, config: &ChartConfig) -> Result<ChartElemen
                     };
                     let y = linear.map(val);
                     points.push((x, baseline, y));
-                    dot_data.push((cat.clone(), val));
+                    dot_data.push((cat.to_string(), val));
                 }
 
                 if points.is_empty() {
@@ -406,7 +391,7 @@ pub fn render_area(data: &DataTable, config: &ChartConfig) -> Result<ChartElemen
                     display_label_overrides: None,
                     range: (0.0, inner_width),
                     y_position: margins.top + inner_height,
-                    available_width: inner_width,
+                    available_width: label_width,
                     x_format: x_format.as_deref(),
                     chart_height: Some(inner_height),
                     grid: &grid,
@@ -478,11 +463,10 @@ pub fn render_area(data: &DataTable, config: &ChartConfig) -> Result<ChartElemen
 
         let mut points: Vec<(f64, f64, f64)> = Vec::new();
 
+        let category_rows = first_rows(data, &category_field);
         for cat in &categories {
-            let row_i = match (0..data.num_rows()).find(|&i| {
-                data.get_string(i, &category_field).as_deref() == Some(cat.as_str())
-            }) {
-                Some(i) => i,
+            let row_i = match category_rows.get(cat) {
+                Some(&i) => i,
                 None => continue,
             };
             let val = match data.get_f64(row_i, &value_field) {
@@ -546,7 +530,7 @@ pub fn render_area(data: &DataTable, config: &ChartConfig) -> Result<ChartElemen
                     display_label_overrides: None,
                     range: (0.0, inner_width),
                     y_position: margins.top + inner_height,
-                    available_width: inner_width,
+                    available_width: label_width,
                     x_format: x_format.as_deref(),
                     chart_height: Some(inner_height),
                     grid: &grid,

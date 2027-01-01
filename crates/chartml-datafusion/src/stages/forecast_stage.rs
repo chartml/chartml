@@ -1,11 +1,14 @@
 //! Forecast stage: extract series from DataFusion, run chartml-forecast, merge results.
 
+use arrow::array::{new_null_array, ArrayRef, BooleanArray, RecordBatch};
+use arrow::datatypes::{DataType, Field, Schema};
 use chartml_core::data::{Row, get_f64};
 use chartml_core::error::ChartError;
 use chartml_core::spec::ForecastSpec;
 use chartml_forecast::{ForecastConfig, ForecastModel, TimeSeries};
 use datafusion::prelude::*;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::conversion;
 
@@ -46,16 +49,15 @@ pub async fn execute(
         .table(current_table)
         .await
         .map_err(|e| ChartError::DataError(format!("Forecast stage table error: {}", e)))?;
-    let batches = df
-        .collect()
+    let (schema, batches) = super::collect_with_schema(df)
         .await
         .map_err(|e| ChartError::DataError(format!("Forecast stage collect error: {}", e)))?;
     let rows = conversion::record_batch_to_rows(&batches);
 
-    if rows.is_empty() {
-        return Err(ChartError::DataError(
-            "Forecast stage: no data to forecast".to_string(),
-        ));
+    // Nothing to forecast from: the input passes through with no points.
+    if rows.iter().all(|row| has_no_value(row, &spec.value)) {
+        check_columns(&schema, spec)?;
+        return register_without_points(ctx, current_table, &schema, &batches);
     }
 
     // 2. Build forecast config
@@ -84,6 +86,11 @@ pub async fn execute(
     let mut result_rows: Vec<Row> = Vec::new();
 
     for (group_key, group_rows) in &groups {
+        if group_rows.iter().all(|row| has_no_value(row, &spec.value)) {
+            result_rows.extend(group_rows.iter().map(|row| historical_row(row)));
+            continue;
+        }
+
         // Extract time series
         let (series, extra_cols) = extract_series(group_rows, &spec.timestamp, &spec.value)?;
 
@@ -96,14 +103,7 @@ pub async fn execute(
         let last_historical_value = group_rows.last()
             .and_then(|r| get_f64(r, &spec.value));
 
-        for row in group_rows.iter() {
-            let mut out_row = (*row).clone();
-            out_row.insert("is_forecast".to_string(), serde_json::json!(false));
-            out_row.insert("forecast".to_string(), serde_json::Value::Null);
-            out_row.insert("lower_bound".to_string(), serde_json::Value::Null);
-            out_row.insert("upper_bound".to_string(), serde_json::Value::Null);
-            result_rows.push(out_row);
-        }
+        result_rows.extend(group_rows.iter().map(|row| historical_row(row)));
 
         // Set forecast + bounds on last historical row for seamless connection:
         // - forecast = last actual value (dashed line connects to solid line)
@@ -183,6 +183,74 @@ pub async fn execute(
             ChartError::DataError(format!("Forecast stage register error: {}", e))
         })?;
 
+    Ok(output_table)
+}
+
+/// Whether the row holds no value in `column`.
+fn has_no_value(row: &Row, column: &str) -> bool {
+    row.get(column).is_none_or(serde_json::Value::is_null)
+}
+
+/// A row of the input as it appears in the result, before any forecast values.
+fn historical_row(row: &Row) -> Row {
+    let mut row = row.clone();
+    row.insert("is_forecast".to_string(), serde_json::json!(false));
+    row.insert("forecast".to_string(), serde_json::Value::Null);
+    row.insert("lower_bound".to_string(), serde_json::Value::Null);
+    row.insert("upper_bound".to_string(), serde_json::Value::Null);
+    row
+}
+
+/// Every column the forecast names must exist.
+fn check_columns(schema: &Schema, spec: &ForecastSpec) -> Result<(), ChartError> {
+    let group_by = spec.group_by.iter().flatten();
+    for column in [&spec.timestamp, &spec.value].into_iter().chain(group_by) {
+        if schema.column_with_name(column).is_none() {
+            return Err(ChartError::DataError(format!(
+                "Forecast: column '{column}' not found"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Register the input with the forecast's columns added and no forecast rows.
+fn register_without_points(
+    ctx: &SessionContext,
+    current_table: &str,
+    schema: &Schema,
+    batches: &[RecordBatch],
+) -> Result<String, ChartError> {
+    const BOUNDS: [&str; 3] = ["forecast", "lower_bound", "upper_bound"];
+    let kept: Vec<usize> = (0..schema.fields().len())
+        .filter(|&i| {
+            let name = schema.field(i).name().as_str();
+            name != "is_forecast" && !BOUNDS.contains(&name)
+        })
+        .collect();
+    let mut fields: Vec<_> = kept.iter().map(|&i| schema.fields()[i].clone()).collect();
+    fields.push(Arc::new(Field::new("is_forecast", DataType::Boolean, false)));
+    fields.extend(BOUNDS.map(|name| Arc::new(Field::new(name, DataType::Float64, true))));
+    let output_schema = Arc::new(Schema::new(fields));
+
+    let batches = batches
+        .iter()
+        .map(|batch| {
+            let rows = batch.num_rows();
+            let mut columns: Vec<ArrayRef> =
+                kept.iter().map(|&i| batch.column(i).clone()).collect();
+            columns.push(Arc::new(BooleanArray::from(vec![false; rows])));
+            columns.extend(BOUNDS.map(|_| new_null_array(&DataType::Float64, rows)));
+            RecordBatch::try_new(output_schema.clone(), columns)
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| ChartError::DataError(format!("Forecast stage batch error: {}", e)))?;
+
+    let output_table = format!("__stage_fcast_{}", current_table);
+    let mem_table = datafusion::datasource::MemTable::try_new(output_schema, vec![batches])
+        .map_err(|e| ChartError::DataError(format!("Forecast stage MemTable error: {}", e)))?;
+    ctx.register_table(&output_table, Arc::new(mem_table))
+        .map_err(|e| ChartError::DataError(format!("Forecast stage register error: {}", e)))?;
     Ok(output_table)
 }
 

@@ -1,3 +1,4 @@
+use super::margins::{calculate_margins, MarginConfig, X_AXIS_TITLE_ROW};
 use crate::element::{ChartElement, TextAnchor, TextRole, TextStyle};
 use crate::layout::labels::{measure_text, TextMetrics};
 
@@ -64,6 +65,73 @@ impl Default for LegendConfig {
             text_metrics: TextMetrics::default(),
         }
     }
+}
+
+/// The top padding a crowded chart may give up: what is left still holds the
+/// upper half of the highest y tick label.
+const TOP_PADDING_GIVES: f64 = 12.0;
+
+/// The least room below the x axis line, the x axis title's row aside: it
+/// holds the tick labels of an axis that does not turn them.
+const LEAST_BELOW_AXIS: f64 = 20.0;
+
+/// Keeps at least half of a chart's height for its marks. `margins` are the
+/// chart's margins before its legend is applied to them; `legend` is the
+/// layout of a legend the chart draws, `None` for one that draws none, and
+/// `legend_extent` the height that legend and its gap take above or below the
+/// plot when laid out in full (0.0 at a side).
+///
+/// Where those would take more than half, they give up room in this order: the
+/// padding above the plot (kept when data labels sit in it); the legend's rows, down to one; the room for
+/// rotated x labels, which cuts them, down to `shortest_names` (the bottom
+/// margin their shortest readable form needs), taking with it any padding below
+/// the axis they do not need; the last legend row; then the rest of the labels'
+/// room and of the padding below the axis. An x axis title
+/// keeps its row. A chart with room to spare is left as it was. Returns the
+/// settings to lay the legend out with.
+fn keep_half_for_marks(
+    margins: &mut MarginConfig,
+    legend: Option<(LegendConfig, LegendPlacement)>,
+    legend_extent: f64,
+    shortest_names: f64,
+    chart_height: f64,
+) -> Option<LegendConfig> {
+    let full_names = margins.x_label_strategy_margin;
+    let mut without_names = margins.clone();
+    without_names.x_label_strategy_margin = 0.0;
+    let fixed = calculate_margins(&without_names);
+    let mut spare = chart_height / 2.0 - fixed.top - fixed.bottom;
+    let top_gives = if margins.labels_above_marks { 0.0 } else { TOP_PADDING_GIVES };
+    margins.top_padding_given = (full_names + legend_extent - spare).clamp(0.0, top_gives);
+    spare += margins.top_padding_given;
+    let title_row = if margins.has_x_axis_label { X_AXIS_TITLE_ROW } else { 0.0 };
+    let padding_below = (fixed.bottom - title_row - LEAST_BELOW_AXIS).max(0.0);
+    // What the names need beside the bottom margin already there: below zero
+    // where that margin has padding to spare. Names that turn need their room
+    // even when they asked for no more than that margin.
+    let least_for_names = (shortest_names - fixed.bottom).clamp(-padding_below, full_names);
+    let mut room_for_names = spare;
+    let legend = legend.map(|(mut config, placement)| {
+        if matches!(placement.position, LegendPosition::Top | LegendPosition::Bottom) {
+            let row = config.row_height;
+            let with_full_names = ((spare - full_names - LEGEND_GAP) / row).floor();
+            let beside_one_row = spare - row - LEGEND_GAP;
+            // The last row stays only while the names beside it can still be read.
+            let rows = if with_full_names >= 1.0 {
+                with_full_names as usize
+            } else if beside_one_row >= least_for_names {
+                room_for_names = beside_one_row;
+                1
+            } else {
+                0
+            };
+            config.max_rows = config.max_rows.min(rows);
+        }
+        config
+    });
+    margins.x_label_strategy_margin = full_names.min(room_for_names.max(0.0));
+    margins.bottom_padding_given = (-room_for_names).clamp(0.0, padding_below);
+    legend
 }
 
 /// Result of legend layout computation.
@@ -457,6 +525,41 @@ impl LegendBlock {
         Self::for_chart(config, labels, colors, legend_config)
     }
 
+    /// The legend a series chart draws while its marks keep half the chart's
+    /// height (legend rows, label room and padding give way), with its room applied to
+    /// `margins`. `shortest_names` is the bottom margin the x labels need in
+    /// their shortest readable form, 0.0 for a chart that does not turn them.
+    pub fn fitted(
+        config: &crate::plugin::ChartConfig,
+        labels: &[String],
+        colors: &[String],
+        legend_config: LegendConfig,
+        margins: &mut MarginConfig,
+        shortest_names: f64,
+    ) -> Result<Option<Self>, crate::error::ChartError> {
+        let placement = LegendPlacement::from_style(config.visualize.style.as_ref())?;
+        let extent = Self::for_series(config, labels, colors, legend_config.clone())?
+            .map(|full| full.reserve())
+            .map(|reserve| reserve.top + reserve.bottom)
+            .filter(|height| *height > 0.0)
+            .map_or(0.0, |height| height + LEGEND_GAP);
+        let fitted = keep_half_for_marks(
+            margins,
+            (labels.len() > 1).then_some((legend_config, placement)),
+            extent,
+            shortest_names,
+            config.height,
+        );
+        let legend = match fitted {
+            Some(settings) => Self::for_series(config, labels, colors, settings)?,
+            None => None,
+        };
+        if let Some(ref legend) = legend {
+            legend.reserve().apply_to(margins);
+        }
+        Ok(legend)
+    }
+
     /// The `legend` group: the legend drawn at its placement, `mark_for`
     /// giving each item's symbol by item index.
     pub fn group(
@@ -493,6 +596,10 @@ impl LegendBlock {
             LegendPosition::Left | LegendPosition::Right => true,
             LegendPosition::Top | LegendPosition::Bottom => false,
         };
+        // No row to draw in above or below the plot: no legend.
+        if !side && config.max_rows == 0 {
+            return None;
+        }
         let available_width = if side {
             chart_width * SIDE_LEGEND_MAX_WIDTH_FRACTION
         } else {

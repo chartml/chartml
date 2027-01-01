@@ -1,9 +1,9 @@
 use chartml_core::element::{paint_class, ChartElement, ElementData, TextAnchor, TextRole, TextStyle, Transform};
 use chartml_core::error::ChartError;
-use chartml_core::format::NumberFormatter;
 pub use chartml_core::format::format_value;
 use chartml_core::format::{detect_date_format, reformat_date_label};
-use chartml_core::layout::labels::{TEXT_ASCENT_FRACTION, LabelStrategy, LabelStrategyConfig, TextMetrics, measure_text, truncate_label_with_metrics};
+use chartml_core::layout::labels::{TEXT_ASCENT_FRACTION, LabelStrategy, LabelStrategyConfig, TextMetrics, measure_text, truncate_label_with_metrics, format_axis_value, value_tick_stride};
+use chartml_core::layout::margins::{MarginConfig, Margins, X_AXIS_TITLE_ROW};
 use chartml_core::plugin::ChartConfig;
 use chartml_core::scales::{ScaleBand, ScaleLinear};
 use chartml_core::spec::{AnnotationSpec, FieldRef, FieldRefItem, MarkEncoding};
@@ -242,58 +242,6 @@ pub fn get_x_format(config: &ChartConfig) -> Option<String> {
     })
 }
 
-/// Format a tick label with SI suffix abbreviation when values are large.
-///
-/// When `tick_step` is \>= 1_000_000_000 uses "B" suffix, \>= 1_000_000 uses "M",
-/// \>= 1_000 uses "K". The value is divided by the magnitude before formatting
-/// with the given format string, and the suffix is appended after the formatted
-/// number. Trailing ".0" or unnecessary decimals are cleaned up so that e.g.
-/// "$1.0B" becomes "$1B".
-///
-/// This is only applied when an explicit format string is provided AND the tick
-/// step indicates large magnitude. For tick labels without an explicit format,
-/// the standard `format_tick_value` is used unchanged.
-fn format_tick_value_si(value: f64, tick_step: f64, fmt: &str) -> String {
-    let (divisor, suffix) = if tick_step >= 1_000_000_000.0 {
-        (1_000_000_000.0, "B")
-    } else if tick_step >= 1_000_000.0 {
-        (1_000_000.0, "M")
-    } else if tick_step >= 1_000.0 {
-        (1_000.0, "K")
-    } else {
-        // No abbreviation needed — use standard format_value
-        return format_value(value, Some(fmt));
-    };
-
-    let scaled = value / divisor;
-
-    // Build a modified format string: strip comma grouping since abbreviated
-    // values are small (e.g. 1, 2, 3) and commas are meaningless.
-    let fmt_no_comma = fmt.replace(',', "");
-    let formatted = NumberFormatter::new(&fmt_no_comma).format(scaled);
-
-    // Clean up unnecessary trailing decimals: "$1.0" -> "$1", "$2.00" -> "$2"
-    // but preserve meaningful decimals like "$1.5" or "$3.52".
-    let cleaned = strip_trailing_zero_decimals(&formatted);
-
-    format!("{}{}", cleaned, suffix)
-}
-
-/// Strip trailing ".0", ".00", etc. from a formatted number string.
-/// Handles currency prefixes/signs: finds the decimal point in the numeric
-/// portion and removes it if all digits after it are zeros.
-fn strip_trailing_zero_decimals(s: &str) -> String {
-    // Find the position of the decimal point
-    if let Some(dot_pos) = s.rfind('.') {
-        // Check if everything after the dot is zeros
-        let after_dot = &s[dot_pos + 1..];
-        if !after_dot.is_empty() && after_dot.chars().all(|c| c == '0') {
-            return s[..dot_pos].to_string();
-        }
-    }
-    s.to_string()
-}
-
 /// Format a numeric value for use as an axis tick label.
 ///
 /// This implements D3's automatic tick formatting: plain number notation with
@@ -411,12 +359,155 @@ fn rotated_label_max_length(
     by_left.min(by_bottom).max(0.0)
 }
 
+/// The room below the axis line a rotated label `length` long needs: the
+/// inverse of [`rotated_label_max_length`]'s bottom limit.
+fn room_below_rotated_label(length: f64, has_axis_title: bool, metrics: &TextMetrics) -> f64 {
+    let diag = std::f64::consts::FRAC_1_SQRT_2;
+    let title_row = if has_axis_title { X_AXIS_TITLE_ROW } else { 0.0 };
+    title_row + ROTATED_LABEL_OFFSET + ROTATED_LABEL_EDGE_PAD
+        + ((1.0 - TEXT_ASCENT_FRACTION) * metrics.font_size_px + length) * diag
+        // So that rounding does not cut a label of exactly this length.
+        + 1e-6
+}
+
+/// How x labels are measured when choosing their angle and which to show.
+fn x_label_config(theme: &Theme) -> LabelStrategyConfig {
+    LabelStrategyConfig {
+        text_metrics: TextMetrics::from_theme_axis_label(theme),
+        ..LabelStrategyConfig::default()
+    }
+}
+
+/// Whether the rotated label at `index` is drawn.
+fn rotated_label_is_shown(index: usize, skip_factor: Option<usize>) -> bool {
+    skip_factor.is_none_or(|factor| index.is_multiple_of(factor))
+}
+
+/// The room to keep below the x axis for labels that will be rotated in a plot
+/// `plot_width` wide; zero when they will not be.
+pub(crate) fn rotated_label_margin(labels: &[String], plot_width: f64, theme: &Theme) -> f64 {
+    match LabelStrategy::determine(labels, plot_width, &x_label_config(theme)) {
+        LabelStrategy::Rotated { margin, .. } => margin,
+        _ => 0.0,
+    }
+}
+
+/// Whether labels turned in a plot `plot_width` wide would be cut with
+/// `margin_bottom` between the x axis line and the SVG's bottom edge.
+pub(crate) fn rotated_labels_are_cut(
+    labels: &[String],
+    plot_width: f64,
+    margin_bottom: f64,
+    has_axis_title: bool,
+    theme: &Theme,
+) -> bool {
+    let config = x_label_config(theme);
+    let LabelStrategy::Rotated { skip_factor, .. } =
+        LabelStrategy::determine(labels, plot_width, &config)
+    else {
+        return false;
+    };
+    let longest = rotated_label_max_length(f64::INFINITY, margin_bottom, has_axis_title, &config.text_metrics);
+    labels
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| rotated_label_is_shown(*i, skip_factor))
+        .any(|(_, label)| measure_text(label, &config.text_metrics) > longest)
+}
+
+/// The fewest characters of a name, before its ellipsis, that still tell the
+/// reader which one it is.
+const SHORTEST_NAME_CHARS: usize = 4;
+
+/// The bottom margin, legend aside, that holds every rotated label cut to
+/// [`SHORTEST_NAME_CHARS`]; zero when the labels stay level in a plot
+/// `plot_width` wide.
+pub(crate) fn shortest_names_margin(labels: &[String], plot_width: f64, has_axis_title: bool, theme: &Theme) -> f64 {
+    let config = x_label_config(theme);
+    if !matches!(LabelStrategy::determine(labels, plot_width, &config), LabelStrategy::Rotated { .. }) {
+        return 0.0;
+    }
+    let metrics = config.text_metrics;
+    let longest = labels
+        .iter()
+        .map(|label| {
+            let short = if label.chars().count() > SHORTEST_NAME_CHARS {
+                format!("{}\u{2026}", label.chars().take(SHORTEST_NAME_CHARS).collect::<String>())
+            } else {
+                label.clone()
+            };
+            measure_text(&short, &metrics)
+        })
+        .fold(0.0_f64, f64::max);
+    room_below_rotated_label(longest, has_axis_title, &metrics)
+}
+
+/// What [`make_room_for_rotated_labels`] needs to know about an x axis.
+pub(crate) struct RotatedLabels<'a> {
+    pub chart_width: f64,
+    /// The band keys the ticks are placed by.
+    pub categories: &'a [String],
+    /// The text shown at each tick, as [`format_display_labels`] gives it.
+    pub labels: &'a [String],
+    /// The margins `margins` was calculated from: the room below the axis
+    /// (a bottom legend aside), the axis title and the left margin's limit.
+    pub margin_config: &'a MarginConfig,
+    pub theme: &'a Theme,
+}
+
+/// A rotated label runs down and to the left of its tick, so the first ticks
+/// have the least room. Widens the left margin until every shown label is as
+/// long as the bottom margin allows, up to `max_left_margin`; a chart whose
+/// labels already are keeps its margin.
+///
+/// Returns the plot width the labels are to be chosen for: the width before
+/// widening, so that a narrower plot cannot change which labels show or their
+/// angle.
+pub(crate) fn make_room_for_rotated_labels(margins: &mut Margins, axis: &RotatedLabels) -> f64 {
+    let plot_width = margins.inner_width(axis.chart_width);
+    let config = x_label_config(axis.theme);
+    let metrics = config.text_metrics.clone();
+    let LabelStrategy::Rotated { skip_factor, .. } =
+        LabelStrategy::determine(axis.labels, plot_width, &config)
+    else {
+        return plot_width;
+    };
+    let margin_bottom = margins.bottom - axis.margin_config.bottom_legend_extent();
+    let longest = rotated_label_max_length(f64::INFINITY, margin_bottom, axis.margin_config.has_x_axis_label, &metrics);
+    // Where each tick is as a share of the plot width.
+    let band = ScaleBand::new(axis.categories.to_vec(), (0.0, 1.0));
+    let diag = std::f64::consts::FRAC_1_SQRT_2;
+    let needed = axis
+        .categories
+        .iter()
+        .zip(axis.labels)
+        .enumerate()
+        .filter(|(i, _)| rotated_label_is_shown(*i, skip_factor))
+        .filter_map(|(_, (category, label))| {
+            let share = band.map(category)? + band.bandwidth() / 2.0;
+            let length = measure_text(label, &metrics).min(longest);
+            // Inverts `rotated_label_max_length`'s left limit; the last term
+            // keeps rounding from cutting a label that exactly fits.
+            let room = length * diag + ROTATED_LABEL_EDGE_PAD
+                + TEXT_ASCENT_FRACTION * metrics.font_size_px * diag + 1e-6;
+            // room <= left + share * (chart_width - left - right)
+            Some((room - share * (axis.chart_width - margins.right)) / (1.0 - share))
+        })
+        .fold(0.0_f64, f64::max);
+    let widest = axis.margin_config.max_left_margin.min(margins.left + plot_width * MOST_OF_PLOT_GIVEN_TO_LABELS);
+    margins.left = margins.left.max(needed.min(widest));
+    plot_width
+}
+
+/// The most of the plot width the left margin takes to hold rotated labels.
+const MOST_OF_PLOT_GIVEN_TO_LABELS: f64 = 0.25;
+
 /// Gap between the x axis line and a rotated label's anchor.
 const ROTATED_LABEL_OFFSET: f64 = 10.0;
 /// Space kept between a rotated label and the SVG's edge.
 const ROTATED_LABEL_EDGE_PAD: f64 = 2.0;
-/// Height of the row an x axis title takes below the tick labels.
-const X_AXIS_TITLE_ROW: f64 = 20.0;
+/// Room kept under the x axis title's baseline for its descenders.
+const AXIS_TITLE_DESCENT: f64 = 4.0;
 
 /// Result of x-axis generation, including the computed label strategy.
 pub struct XAxisResult {
@@ -458,10 +549,7 @@ pub fn generate_x_axis_with_display(
     // Step 2: Determine label strategy — measured under the theme's axis
     // label metrics so rotation, skip factors, and truncation all see the
     // actual rendered width of the tick text.
-    let label_config = LabelStrategyConfig {
-        text_metrics: TextMetrics::from_theme_axis_label(theme),
-        ..LabelStrategyConfig::default()
-    };
+    let label_config = x_label_config(theme);
     let strategy = LabelStrategy::determine(&display_labels, available_width, &label_config);
 
     let mut elements = Vec::new();
@@ -535,6 +623,24 @@ pub fn generate_x_axis_with_display(
 
         LabelStrategy::Rotated { margin: _, skip_factor } => {
             // rotation margin handled by MarginConfig
+            let cut = |i: usize, x: f64, label: &str| {
+                rotated_label_is_shown(i, *skip_factor).then(|| {
+                    let max_length = rotated_label_max_length(
+                        x + params.margin_left,
+                        params.margin_bottom,
+                        axis_label.is_some(),
+                        &label_config.text_metrics,
+                    );
+                    truncate_label_with_metrics(label, max_length, &label_config.text_metrics)
+                })
+            };
+            // Where not even one letter and its ellipsis fit, the axis draws no
+            // names at all.
+            let names_fit = display_labels.iter().enumerate().all(|(i, label)| {
+                band.map(&band_keys[i])
+                    .and_then(|x| cut(i, x + bandwidth / 2.0, label))
+                    .is_none_or(|shown| shown != "\u{2026}" || *label == shown)
+            });
 
             for (i, label) in display_labels.iter().enumerate() {
                 let orig_label = &band_keys[i];
@@ -549,23 +655,12 @@ pub fn generate_x_axis_with_display(
                     stroke_dasharray: None, opacity: None, class: "tick".to_string(),
                 });
                 // Label -- skip if skip_factor says so
-                let should_show = match skip_factor {
-                    Some(factor) => i % factor == 0,
-                    None => true,
-                };
-                if should_show {
+                if let Some(shown) = cut(i, x, label).filter(|_| names_fit) {
                     // A rotated label runs from its anchor down and to the
                     // left. It keeps its full text while that fits inside the
                     // SVG; a longer one is cut with an ellipsis (the full text
                     // stays as its <title>) so it never leaves the SVG.
                     let ts = TextStyle::for_role(theme, TextRole::AxisLabel);
-                    let max_length = rotated_label_max_length(
-                        x + params.margin_left,
-                        params.margin_bottom,
-                        axis_label.is_some(),
-                        &label_config.text_metrics,
-                    );
-                    let shown = truncate_label_with_metrics(label, max_length, &label_config.text_metrics);
                     let text = ChartElement::Text {
                         x, y: y_position + 10.0,
                         content: shown.clone(),
@@ -581,15 +676,7 @@ pub fn generate_x_axis_with_display(
                         class: paint_class("tick-label axis-label", theme.axis_label_color.is_some()),
                         data: None,
                     };
-                    if shown == *label {
-                        elements.push(text);
-                    } else {
-                        elements.push(ChartElement::Group {
-                            class: "tick-label-shortened".to_string(),
-                            transform: None,
-                            children: vec![text, ChartElement::Title { content: label.clone() }],
-                        });
-                    }
+                    push_tick_label(&mut elements, text, &shown, label);
                 }
             }
         }
@@ -697,7 +784,14 @@ pub fn generate_x_axis_with_display(
             LabelStrategy::Rotated { margin, .. } => *margin,
             _ => 0.0,
         };
-        let label_y = y_position + 38.0 + strategy_margin;
+        // A crowded chart grants less than that: the title then sits at the
+        // bottom of the room below the axis.
+        let wanted = y_position + 38.0 + strategy_margin;
+        let label_y = if wanted > y_position + params.margin_bottom {
+            y_position + params.margin_bottom - AXIS_TITLE_DESCENT
+        } else {
+            wanted
+        };
         let ts = TextStyle::for_role(theme, TextRole::AxisLabel);
         elements.push(ChartElement::Text {
             x: mid_x,
@@ -720,6 +814,22 @@ pub fn generate_x_axis_with_display(
     XAxisResult { elements }
 }
 
+/// Adds a tick label. One drawn cut carries its full text as hover text.
+fn push_tick_label(elements: &mut Vec<ChartElement>, text: ChartElement, shown: &str, full: &str) {
+    if shown == full {
+        elements.push(text);
+    } else {
+        elements.push(ChartElement::Group {
+            class: "tick-label-shortened".to_string(),
+            transform: None,
+            children: vec![text, ChartElement::Title { content: full.to_string() }],
+        });
+    }
+}
+
+/// Room between a category name at the left and the axis line.
+pub(crate) const CATEGORY_NAME_OFFSET: f64 = 8.0;
+
 /// Generate y-axis with optional separate display labels.
 /// `band_keys` are used for ScaleBand positioning (must be unique).
 /// `display_label_overrides`, when Some, provides the text to show (may contain duplicates).
@@ -728,10 +838,11 @@ pub fn generate_y_axis_with_display(
     display_label_overrides: Option<&[String]>,
     range: (f64, f64),
     x_position: f64,
-    _formatter: Option<&str>,
+    max_name_width: f64,
     theme: &Theme,
 ) -> Vec<ChartElement> {
     let band = ScaleBand::new(band_keys.to_vec(), range);
+    let metrics = TextMetrics::from_theme_axis_label(theme);
     let bandwidth = band.bandwidth();
     let mut elements = Vec::new();
 
@@ -768,11 +879,13 @@ pub fn generate_y_axis_with_display(
         });
 
         // Label
+        let label = &display_labels[i];
+        let shown = truncate_label_with_metrics(label, max_name_width, &metrics);
         let ts = TextStyle::for_role(theme, TextRole::AxisLabel);
-        elements.push(ChartElement::Text {
-            x: x_position - 8.0,
+        let text = ChartElement::Text {
+            x: x_position - CATEGORY_NAME_OFFSET,
             y,
-            content: display_labels[i].clone(),
+            content: shown.clone(),
             anchor: TextAnchor::End,
             dominant_baseline: Some("middle".to_string()),
             transform: None,
@@ -784,7 +897,8 @@ pub fn generate_y_axis_with_display(
             fill: Some(theme.axis_text_color().to_string()),
             class: paint_class("tick-label axis-label", theme.axis_label_color.is_some()),
             data: None,
-        });
+        };
+        push_tick_label(&mut elements, text, &shown, label);
     }
 
     elements
@@ -794,7 +908,7 @@ pub fn generate_y_axis_with_display(
 /// large values, else D3-style auto-formatting at the axis's tick step.
 fn y_tick_label(value: f64, fmt: Option<&str>, tick_step: f64) -> String {
     match fmt {
-        Some(f) => format_tick_value_si(value, tick_step, f),
+        Some(f) => format_axis_value(value, tick_step, f),
         None => format_tick_value(value, tick_step),
     }
 }
@@ -1050,6 +1164,12 @@ pub fn generate_x_axis_numeric(params: &XAxisNumericParams) -> Vec<ChartElement>
     let scale = ScaleLinear::new(domain, range);
     let ticks = scale.ticks(tick_count);
     let tick_step = compute_tick_step(&ticks, domain);
+    // When an explicit format string is provided (e.g. ".0%" for normalized
+    // stacked charts), use it with SI abbreviation for large values.
+    // Otherwise fall back to D3-style auto-formatting with comma separators,
+    // matching the vertical y-axis behavior.
+    let labelled: Vec<(f64, String)> = ticks.iter().map(|val| (scale.map(*val), y_tick_label(*val, fmt, tick_step))).collect();
+    let stride = value_tick_stride(&labelled, &TextMetrics::from_theme_tick_value(theme));
     let mut elements = Vec::new();
 
     // Axis line
@@ -1064,14 +1184,7 @@ pub fn generate_x_axis_numeric(params: &XAxisNumericParams) -> Vec<ChartElement>
         class: "axis-line".to_string(),
     });
 
-    for val in &ticks {
-        let x = scale.map(*val);
-        // When an explicit format string is provided (e.g. ".0%" for normalized
-        // stacked charts), use it with SI abbreviation for large values.
-        // Otherwise fall back to D3-style auto-formatting with comma separators,
-        // matching the vertical y-axis behavior.
-        let label = y_tick_label(*val, fmt, tick_step);
-
+    for (x, label) in labelled.into_iter().step_by(stride) {
         // Vertical grid line
         if grid.show_x && should_draw_vertical_grid(&theme.grid_style) {
             if let Some(ch) = chart_height {
@@ -1661,11 +1774,17 @@ pub(crate) const DATA_LABEL_OFFSET: f64 = 5.0;
 /// counterpart of above a vertical bar), in its middle (`center`), or inside
 /// its start (`bottom`). Returns the label's x, its anchor, and whether it
 /// sits past the bar's end (so the chart keeps room for it on the right).
-pub(crate) fn horizontal_label_position(position: Option<&str>, bar_end: f64) -> (f64, TextAnchor, bool) {
+pub(crate) fn horizontal_label_position(position: Option<&str>, bar_start: f64, bar_end: f64) -> (f64, TextAnchor, bool) {
+    // Outwards is to the right, or to the left for a negative bar.
+    let (step, outer, inner) = if bar_end >= bar_start {
+        (DATA_LABEL_OFFSET, TextAnchor::Start, TextAnchor::Start)
+    } else {
+        (-DATA_LABEL_OFFSET, TextAnchor::End, TextAnchor::End)
+    };
     match position {
-        Some("center") => (bar_end / 2.0, TextAnchor::Middle, false),
-        Some("bottom") => (DATA_LABEL_OFFSET, TextAnchor::Start, false),
-        _ => (bar_end + DATA_LABEL_OFFSET, TextAnchor::Start, true),
+        Some("center") => ((bar_start + bar_end) / 2.0, TextAnchor::Middle, false),
+        Some("bottom") => (bar_start + step, inner, false),
+        _ => (bar_end + step, outer, true),
     }
 }
 
@@ -1763,5 +1882,25 @@ mod y_tick_target_tests {
         assert_eq!(y_tick_target((119.0, 0.0), &theme), 4);
         assert_eq!(y_tick_target((60.0, 0.0), &theme), 2);
         assert_eq!(y_tick_target((10.0, 0.0), &theme), 2);
+    }
+}
+
+#[cfg(test)]
+mod rotated_label_margin_tests {
+    use super::*;
+
+    #[test]
+    fn the_plot_keeps_three_quarters_of_its_width() {
+        let theme = Theme::default();
+        let labels: Vec<String> = (0..4).map(|i| format!("A very long category name number {i}")).collect();
+        let mut margins = Margins { top: 10.0, right: 20.0, bottom: 200.0, left: 40.0 };
+        make_room_for_rotated_labels(&mut margins, &RotatedLabels {
+            chart_width: 300.0,
+            categories: &labels,
+            labels: &labels,
+            margin_config: &MarginConfig::default(),
+            theme: &theme,
+        });
+        assert_eq!(margins.left, 40.0 + (300.0 - 40.0 - 20.0) * 0.25);
     }
 }

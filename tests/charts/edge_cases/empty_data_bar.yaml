@@ -1,9 +1,8 @@
-name: "Bar chart with empty data rows — should error"
-tags: [edge-case, empty-data, bar, expect-error]
+name: "Bar chart with empty data rows — says No data"
+tags: [edge-case, empty-data, bar]
 description: >
-  A bar chart spec with an empty rows array. The renderer should
-  produce an error rather than rendering an empty or broken chart.
-  This tests the empty-data guard path.
+  A bar chart spec with an empty rows array. It draws a plain "No data" at the
+  chart's normal size, with the title, and no axes.
 
 chart:
   type: chart
@@ -18,5 +17,6 @@ chart:
     rows: revenue
 
 assertions:
-  expect_error: true
-  error_type: data_error
+  structure:
+    root: svg
+    title_in_svg: true

@@ -827,3 +827,143 @@ async fn test_titled_bar_chart_shows_its_title_once() {
     let whole = root.text_content().unwrap_or_default();
     assert_eq!(whole.matches(TITLE).count(), 1, "the title appears once in the component, got: {whole}");
 }
+
+/// A host's `--chartml-metric-card-padding` moves the label of a card with no
+/// value, drawn as SVG, as far as the label of a card with a value, in both
+/// card layouts.
+#[wasm_bindgen_test]
+fn test_metric_padding_variable_moves_the_label_of_both_cards() {
+    let root = fresh_mount_root();
+    let style = web_sys::window().and_then(|w| w.document()).expect("document").create_element("style").expect("style");
+    style.set_text_content(Some(include_str!("../style/chartml.css")));
+    root.append_child(&style).expect("append style");
+    let chartml = build_chartml();
+
+    for (height, moved) in [(200, -16.0), (100, -4.0)] {
+        let label_tops = ["4", "null"].map(|value| {
+            let element = chartml
+                .render_from_yaml(&format!(
+                    "type: chart\nversion: 1\ndata:\n  provider: inline\n  rows: [{{ value: {value} }}]\nvisualize:\n  type: metric\n  value: value\n  label: Revenue\n  style:\n    height: {height}\n"
+                ))
+                .expect("metric renders");
+            let host: web_sys::HtmlElement = fresh_mount_root().into();
+            let size = format!("width: 1000px; height: {height}px");
+            host.set_attribute("style", &size).expect("size the host");
+            // Kept mounted for the rest of the test page.
+            std::mem::forget(leptos::mount::mount_to(host.clone(), move || chartml_leptos::render_element(&element)));
+            let label = find(&host, ".chartml-metric-label").expect("label");
+            let top = || label.get_bounding_client_rect().top() - host.get_bounding_client_rect().top();
+            let default_top = top();
+            host.set_attribute("style", &format!("{size}; --chartml-metric-card-padding: 4px"))
+                .expect("override the padding");
+            top() - default_top
+        });
+        for (card, shift) in ["with a value", "with no value"].iter().zip(label_tops) {
+            assert!((shift - moved).abs() < 0.5, "{height}px card {card}: label moved {shift}, not {moved}");
+        }
+    }
+}
+
+/// A metric card with no label, over one row holding `value`, mounted in a new
+/// `<div>` styled `parent`.
+fn mount_metric_cards(values: &[&str], format: &str, parent: &str) -> web_sys::HtmlElement {
+    let chartml = build_chartml();
+    let host: web_sys::HtmlElement = fresh_mount_root().into();
+    host.set_attribute("style", parent).expect("style the parent");
+    let elements: Vec<_> = values
+        .iter()
+        .map(|value| {
+            chartml
+                .render_from_yaml(&format!(
+                    "type: chart\nversion: 1\ndata:\n  provider: inline\n  rows: [{{ value: {value} }}]\nvisualize:\n  type: metric\n  value: value\n  format: \"{format}\"\n"
+                ))
+                .expect("metric renders")
+        })
+        .collect();
+    // Kept mounted for the rest of the test page.
+    std::mem::forget(leptos::mount::mount_to(host.clone(), move || {
+        elements.iter().map(chartml_leptos::render_element).collect_view()
+    }));
+    host
+}
+
+fn width_of(element: &web_sys::Element) -> f64 {
+    element.get_bounding_client_rect().width()
+}
+
+fn computed(element: &web_sys::Element, property: &str) -> String {
+    web_sys::window()
+        .expect("window")
+        .get_computed_style(element)
+        .expect("style")
+        .expect("style")
+        .get_property_value(property)
+        .expect("property")
+}
+
+fn add_stylesheet() {
+    let root = fresh_mount_root();
+    let style = web_sys::window().and_then(|w| w.document()).expect("document").create_element("style").expect("style");
+    style.set_text_content(Some(include_str!("../style/chartml.css")));
+    root.append_child(&style).expect("append style");
+}
+
+/// A metric card keeps its width in a parent sized by its content, and cards
+/// with and without a value share a row.
+#[wasm_bindgen_test]
+fn test_metric_cards_do_not_collapse_in_a_parent_sized_by_content() {
+    add_stylesheet();
+    let parents = [
+        "display: flex; width: 900px",
+        "display: inline-block",
+        "display: grid; grid-template-columns: auto auto; width: 900px",
+        "display: flex; flex-direction: column; align-items: flex-start; width: 900px",
+    ];
+    for parent in parents {
+        let host = mount_metric_cards(&["1234567"], "", parent);
+        let card = find(&host, ".chartml-metric-card").expect("card");
+        assert!(width_of(&card) > 400.0, "{parent}: the card is {}px wide", width_of(&card));
+        let value = find(&host, ".chartml-metric-value").expect("value");
+        assert_eq!(computed(&value, "font-size"), "36px", "{parent}");
+
+        let host = mount_metric_cards(&["null"], "", parent);
+        let empty = find(&host, ".chartml-metric-empty").expect("no data card");
+        assert!(width_of(&empty) > 400.0, "{parent}: the empty card is {}px wide", width_of(&empty));
+    }
+
+    let host = mount_metric_cards(&["1234567", "null", "1234567", "null"], "", "display: flex; width: 900px");
+    let cards = host.children();
+    let widths: Vec<f64> = (0..cards.length()).filter_map(|i| cards.item(i)).map(|c| width_of(&c)).collect();
+    assert_eq!(widths.len(), 4, "{widths:?}");
+    assert!(widths.iter().all(|w| (150.0..300.0).contains(w)), "four cards share the row: {widths:?}");
+}
+
+/// A number is not split across lines above the smallest size in a wide host
+/// font. Needs DejaVu Sans, as Linux has.
+#[wasm_bindgen_test]
+fn test_metric_value_is_not_split_in_a_wide_font() {
+    add_stylesheet();
+    for (value, format) in [("1234567.89", "$,.2f"), ("1111111", ",.0f"), ("-888888.88", "$,.2f"), ("1000000000", "$,.0f")] {
+        let host = mount_metric_cards(&[value], format, "");
+        let text = find(&host, ".chartml-metric-value").expect("value");
+        let card = find(&host, ".chartml-metric-card").expect("card");
+        for width in (70..=420).step_by(2) {
+            host.set_attribute("style", &format!("width: {width}px; height: 150px; font-family: 'DejaVu Sans'"))
+                .expect("size the parent");
+            let size: f64 = computed(&text, "font-size").trim_end_matches("px").parse().expect("px");
+            if size <= 14.0 {
+                continue;
+            }
+            let range = web_sys::window().and_then(|w| w.document()).expect("document").create_range().expect("range");
+            range.select_node_contents(&text).expect("select");
+            let rects = range.get_client_rects().expect("rects");
+            assert_eq!(rects.length(), 1, "{value} splits at {width}px and {size}px");
+            let drawn = range.get_bounding_client_rect();
+            assert!(drawn.width() <= width_of(&card) + 0.5, "{value} leaves its {width}px card at {size}px");
+            // `1,111,111` is this wide only in a font with equal-width digits.
+            if value == "1111111" {
+                assert!(drawn.width() / size > 5.5, "DejaVu Sans is not installed");
+            }
+        }
+    }
+}

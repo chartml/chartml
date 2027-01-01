@@ -7,6 +7,147 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- A chart with nothing to show draws a plain "No data" at its usual size, under
+  its title, instead of an error or an empty frame. It takes the theme's
+  secondary text colour and has the class `chartml-no-data`. When there is
+  nothing to show and the data's columns are known, a column that `visualize`
+  names and the data does not have is an error, including one that is ignored
+  while there is data (`compareWith`, `marks`). Data with no rows and no known
+  columns cannot be checked.
+- **`data.columns`** on inline, `url` and `mcp` sources and on `type: source`
+  components names a source's columns and their types. An older release refuses
+  it on a data descriptor and ignores it on a source component.
+- **`chartml-core`**: `ChartRenderer::nothing_to_show` (with a default),
+  `ChartML::nothing_to_show`, the `no_data` module (`check_columns`, `element`,
+  `unplottable`, `Plotted`, `NO_DATA_TEXT`, `NO_DATA_CLASS`),
+  `DataTable::has_value`, `data::apply_declared_columns`, and
+  `spec::ColumnType` and `spec::DeclaredColumns`.
+- **`chartml-core`**: `StackLayout::layout_present` stacks only the pairs of
+  category and series given to it.
+
+### Changed
+
+- **Rust callers of `chartml-core` must change the following**; YAML is read and
+  written as before.
+  - `InlineData` has a new public field, `columns`. Add `..Default::default()`
+    to struct literals.
+  - `SourceSpec` has a new public field, `columns`. Add `columns: None` to
+    struct literals.
+  - `InlineData::result` is now `Option<Box<ResultSpec>>`. Write
+    `result: Some(Box::new(spec))`, and take the value out with
+    `result.map(|boxed| *boxed)`. Read it with `as_deref()`
+    to get `Option<&ResultSpec>`, or `as_deref().cloned()` for an owned copy.
+  - `MarginConfig` has new public fields, `top_padding_given`,
+    `bottom_padding_given` and `labels_above_marks`. Add `..Default::default()`
+    to struct literals.
+
+- A metric card with an empty value shows "No data" instead of "—".
+
+### Fixed
+
+- **`chartml-chart-cartesian`**: every bar starts at zero. Horizontal bars with
+  negative values were drawn from the left edge, so a negative one looked
+  positive; negative grouped and stacked vertical bars hung below their own
+  value. In a stack with both signs the positive values now run up from zero and
+  the negative ones down, where they covered each other and could leave the
+  chart, and only the far end of each side is rounded. A negative horizontal
+  bar's value label sits past its left end, or just across zero when there is
+  no room. Charts with no negative values draw as before.
+- **Crowded charts** (bar, line, area, combined, scatter, pie): the marks keep
+  at least half the chart's height, which does not change. Room is taken from
+  the padding, then from legend rows (down to one), then from x labels (cut to
+  four letters), then the last legend row, then the labels altogether: a name
+  that cannot show one letter is not drawn. An x axis title stays. A pie gives
+  up its padding and extra legend rows before it shrinks. Charts that are not
+  crowded draw as before. `chartml-core` gains `LegendBlock::fitted`,
+  `margins::X_AXIS_TITLE_ROW` and the `MarginConfig` fields
+  `top_padding_given`, `bottom_padding_given` and `labels_above_marks`, with
+  which data labels keep the padding they sit in.
+- **`chartml-chart-cartesian`**: the category names of horizontal bars take at
+  most half the width; a longer name is cut with an ellipsis and shown in full
+  on hover. Names that fit draw as before.
+- **`chartml-chart-cartesian`** and **`chartml-chart-scatter`**: the numbers
+  under horizontal bars, scatter and bubble charts no longer draw over each
+  other on a narrow chart: fewer are drawn, always with the first. Axes whose
+  numbers fit draw as before. `chartml-core` gains
+  `layout::labels::value_tick_stride`.
+- **`chartml-chart-cartesian`**: a value axis whose format writes SI prefixes
+  (type `s`) no longer gets a second suffix (`1kK`). The axis still writes `K`
+  and `B`, and its zero tick reads `0` where it read `0K`. `chartml-core` gains
+  `NumberFormatter::writes_si_prefix`.
+- **`chartml-core`**: an SI format with a precision chooses its prefix after
+  rounding, everywhere it is used: 999,999 with `.3~s` reads `1M`, not `1000k`.
+  A precision smaller than the digits before the prefix now rounds them too, as
+  d3 does: 123,456 with `.2s` reads `120k`, not `123k`.
+- **`chartml-chart-scatter`**: scatter and bubble charts use an axis `format`
+  on that axis, as the other value axes do, where they ignored it. With a y
+  format the left margin is sized to the labels, up to half the width. With no
+  format the chart is unchanged. `chartml-core` gains
+  `layout::labels::format_axis_value`.
+- **`chartml-chart-metric`**: a number too long for its card is drawn smaller,
+  down to 14px, instead of being cut off; a card too narrow for that breaks it.
+  A number that fits with room to spare draws as before; one within a few
+  pixels of the padding may be a little smaller, so that it is not split in a
+  wide host font such as DejaVu Sans or Verdana. The card keeps its width in a
+  parent sized by its content, such as a flex row. A card with a value is now a
+  CSS size container that sets `width` and `min-width` inline, so a host that
+  restyles either needs `!important`. It reads `--chartml-metric-value-size` and
+  `--chartml-metric-card-padding` with the previous sizes as defaults: a host
+  that restyled either property with `!important` should set the variable
+  instead. With `chartml.css` loaded, the label of a card with no value moves
+  with the padding variable too.
+- **`chartml-chart-cartesian`**: the first rotated labels of an x axis are no
+  longer cut off at the chart's left edge. When they would be, the left margin
+  is widened to hold them and the plot is narrower by that much, but never by
+  more than a quarter of its width: past that, a long label is still cut, later
+  than before. Charts whose labels were already whole draw as before.
+- **`chartml-chart-cartesian`**: a combined chart with rotated x labels now
+  keeps the room below the axis that bar, line and area charts keep, so its
+  labels are no longer cut to a few letters. Its plot is shorter by that much,
+  but never by more than a quarter, unless four letters of each label need
+  more: in a short chart the labels are cut to the room that leaves. A chart whose labels were not cut draws as before.
+
+- The built-in aggregate's `=`, `!=` and `in` filters compare numbers by value,
+  so `2.0` in the data equals a written `2`. A chart filtered on a number may
+  now show rows it wrongly left out, or leave out rows it wrongly showed.
+- The built-in aggregate applies a filter on an input column to the rows before
+  aggregating them, as DataFusion does, instead of to the results, where it
+  dropped every row. It also refuses a measure, dimension or filter column that
+  the data does not have, which read as empty or zero. Charts can show
+  different, correct numbers.
+- The built-in aggregate's filters follow SQL: `between`, `notIn`,
+  `startsWith` and `endsWith` apply instead of being ignored, `<`, `>`, `<=`
+  and `>=` order text and dates too, and an empty value passes only `isNull`.
+  A number compared with text is read as text, so `"2"` equals 2, and a date
+  compared with a timestamp is its midnight.
+  As in DataFusion, rules on measures and rules on other columns are two
+  groups, and with the `or` combinator a row must still pass each group.
+- DataFusion divides whole numbers in a measure's expression into decimals, as
+  the built-in engine does, so 1 of 4 is 0.25 and no longer 0; dividing them by
+  0 gives no value instead of failing. Charts can show different, correct
+  numbers.
+- A `variance` aggregation run by DataFusion computes the sample variance
+  instead of failing.
+- The built-in aggregate gives one row for measures with no dimensions over no
+  rows, as SQL does: `count` and `countDistinct` are 0, every other
+  aggregation is empty, and so is a ratio of them. A ratio of counts that a
+  DataFusion aggregate filtered down to no rows is empty too, where it failed.
+- A SQL, aggregate or forecast step whose result has no rows now succeeds and
+  keeps its columns, instead of failing.
+- A synchronous render of a source that has to be fetched now says so, and an
+  inline source with no `rows` is an error (`InlineProvider` included); write
+  `rows: []` for a source with no rows.
+- **`chartml-chart-cartesian`**, **`chartml-core`**: line, area, stacked,
+  grouped and combined charts searched their rows or categories again for every
+  point, so large charts took minutes to draw. Each category is now looked up
+  once, and a line or unstacked area series walks only its own
+  points. This alone changes no drawing.
+- **`chartml-chart-cartesian`**, **`chartml-core`**: a stacked or normalized bar
+  chart built an empty segment for every pair of category and series that had no
+  row. Only pairs with a row are built now. This alone changes no drawing.
+
 ## [6.2.0] - 2026-12-26
 
 ### Added

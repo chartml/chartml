@@ -77,47 +77,55 @@ impl StackLayout {
         series_names: &[String],
         values: &[Vec<f64>],
     ) -> Vec<StackedPoint> {
-        if keys.is_empty() || series_names.is_empty() || values.is_empty() {
+        if values.is_empty() {
             return Vec::new();
         }
 
-        let num_series = series_names.len();
-        let num_keys = keys.len();
-
-        // Determine the order of series indices
-        let ordered_indices = self.compute_order(series_names, values, num_keys);
-
-        // Compute totals per key (needed for Normalize)
-        let totals: Vec<f64> = (0..num_keys)
+        let every_pair: Vec<Vec<(usize, f64)>> = (0..keys.len())
             .map(|k| {
-                (0..num_series)
-                    .map(|s| {
-                        values
-                            .get(s)
-                            .and_then(|v| v.get(k))
-                            .copied()
-                            .unwrap_or(0.0)
+                (0..series_names.len())
+                    .map(|series| {
+                        let value = values.get(series).and_then(|v| v.get(k));
+                        (series, value.copied().unwrap_or(0.0))
                     })
-                    .sum()
+                    .collect()
             })
             .collect();
+        self.layout_present(keys, series_names, &every_pair)
+    }
 
-        let mut results = Vec::with_capacity(num_series * num_keys);
+    /// [`Self::layout`] for only the pairs that have a value: `values[k]` holds
+    /// those of `keys[k]`, as `(series index, value)`, series indices
+    /// ascending. A pair left out adds nothing to its stack and gets no point,
+    /// so the work follows the pairs given.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a series index is not below `series_names.len()`.
+    pub fn layout_present(
+        &self,
+        keys: &[String],
+        series_names: &[String],
+        values: &[Vec<(usize, f64)>],
+    ) -> Vec<StackedPoint> {
+        if keys.is_empty() || series_names.is_empty() {
+            return Vec::new();
+        }
 
-        for k in 0..num_keys {
+        let rank = self.series_rank(series_names.len(), values);
+        let mut results = Vec::with_capacity(values.iter().map(Vec::len).sum());
+
+        for (key, present) in keys.iter().zip(values) {
+            // Needed for Normalize, added in series order.
+            let total = present.iter().fold(0.0, |total, &(_, value)| total + value);
+            let mut present = present.clone();
+            present.sort_by_key(|&(series, _)| rank[series]);
             let mut y_base = 0.0;
 
-            for &s in &ordered_indices {
-                let raw_value = values
-                    .get(s)
-                    .and_then(|v| v.get(k))
-                    .copied()
-                    .unwrap_or(0.0);
-
+            for (series, raw_value) in present {
                 let value = match self.offset {
                     StackOffset::None => raw_value,
                     StackOffset::Normalize => {
-                        let total = totals[k];
                         if total == 0.0 {
                             0.0
                         } else {
@@ -131,8 +139,8 @@ impl StackLayout {
                 y_base = y1;
 
                 results.push(StackedPoint {
-                    key: keys[k].clone(),
-                    series: series_names[s].clone(),
+                    key: key.clone(),
+                    series: series_names[series].clone(),
                     y0,
                     y1,
                     value,
@@ -143,55 +151,31 @@ impl StackLayout {
         results
     }
 
-    /// Compute the order of series indices based on the configured StackOrder.
-    fn compute_order(
-        &self,
-        series_names: &[String],
-        values: &[Vec<f64>],
-        num_keys: usize,
-    ) -> Vec<usize> {
-        let num_series = series_names.len();
+    /// Each series' place in a stack, from the configured StackOrder.
+    fn series_rank(&self, num_series: usize, values: &[Vec<(usize, f64)>]) -> Vec<usize> {
         let mut indices: Vec<usize> = (0..num_series).collect();
+        let mut sums = vec![0.0; num_series];
+        for &(series, value) in values.iter().flatten() {
+            sums[series] += value;
+        }
 
         match self.order {
             StackOrder::None => {
                 // Keep input order
             }
             StackOrder::Ascending => {
-                let sums: Vec<f64> = (0..num_series)
-                    .map(|s| {
-                        (0..num_keys)
-                            .map(|k| {
-                                values
-                                    .get(s)
-                                    .and_then(|v| v.get(k))
-                                    .copied()
-                                    .unwrap_or(0.0)
-                            })
-                            .sum()
-                    })
-                    .collect();
                 indices.sort_by(|&a, &b| sums[a].partial_cmp(&sums[b]).unwrap_or(std::cmp::Ordering::Equal));
             }
             StackOrder::Descending => {
-                let sums: Vec<f64> = (0..num_series)
-                    .map(|s| {
-                        (0..num_keys)
-                            .map(|k| {
-                                values
-                                    .get(s)
-                                    .and_then(|v| v.get(k))
-                                    .copied()
-                                    .unwrap_or(0.0)
-                            })
-                            .sum()
-                    })
-                    .collect();
                 indices.sort_by(|&a, &b| sums[b].partial_cmp(&sums[a]).unwrap_or(std::cmp::Ordering::Equal));
             }
         }
 
-        indices
+        let mut rank = vec![0; num_series];
+        for (place, series) in indices.into_iter().enumerate() {
+            rank[series] = place;
+        }
+        rank
     }
 }
 
@@ -205,6 +189,33 @@ impl Default for StackLayout {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn pairs_left_out_change_no_other_point_and_get_none() {
+        let keys = vec!["Jan".to_string(), "Feb".to_string()];
+        let series = vec!["A".to_string(), "B".to_string(), "C".to_string()];
+        let dense = vec![vec![10.0, 0.0], vec![0.0, -4.0], vec![5.0, 6.0]];
+        let present = vec![vec![(0, 10.0), (2, 5.0)], vec![(1, -4.0), (2, 6.0)]];
+
+        for offset in [StackOffset::None, StackOffset::Normalize] {
+            for order in [StackOrder::None, StackOrder::Ascending, StackOrder::Descending] {
+                let layout = StackLayout::new().offset(offset).order(order);
+                let shape = |p: StackedPoint| (p.key, p.series, p.y0, p.y1, p.value);
+                let kept: Vec<_> = layout
+                    .layout(&keys, &series, &dense)
+                    .into_iter()
+                    .filter(|p| p.value != 0.0)
+                    .map(shape)
+                    .collect();
+                let got: Vec<_> = layout
+                    .layout_present(&keys, &series, &present)
+                    .into_iter()
+                    .map(shape)
+                    .collect();
+                assert_eq!(got, kept, "{offset:?} {order:?}");
+            }
+        }
+    }
 
     #[test]
     fn stack_basic() {

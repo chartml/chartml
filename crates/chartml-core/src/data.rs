@@ -7,11 +7,12 @@ use arrow::array::{
     StringArray, Time64MicrosecondArray, Time64NanosecondArray, Time32MillisecondArray,
     Time32SecondArray, TimestampMicrosecondArray, TimestampMillisecondArray,
     TimestampNanosecondArray, TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array,
-    UInt64Array,
+    UInt64Array, RecordBatchOptions, new_null_array,
 };
 use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 
 use crate::error::ChartError;
+use crate::spec::{ColumnType, DeclaredColumns};
 
 /// A row of data — a map of field names to values.
 /// Used for inline YAML data and backward compatibility.
@@ -88,6 +89,46 @@ pub use group_by_rows as group_by;
 pub use unique_values_rows as unique_values;
 
 // ── DataTable: Arrow-backed columnar data ──
+
+/// `data` with the columns a source declares. A declared column the data does
+/// not have is added, empty. A column with no value in any row takes the
+/// declared type. A column with values keeps the type they gave it.
+pub fn apply_declared_columns(
+    data: DataTable,
+    columns: &DeclaredColumns,
+) -> Result<DataTable, ChartError> {
+    let num_rows = data.num_rows();
+    let schema = data.batch.schema();
+    let mut fields: Vec<Arc<Field>> = schema.fields().iter().cloned().collect();
+    let mut arrays = data.batch.columns().to_vec();
+    for (name, column_type) in columns {
+        let data_type = match column_type {
+            ColumnType::String => DataType::Utf8,
+            ColumnType::Number => DataType::Float64,
+            ColumnType::Boolean => DataType::Boolean,
+        };
+        let field = Arc::new(Field::new(name, data_type.clone(), true));
+        let empty = new_null_array(&data_type, num_rows);
+        match data.field_index.get(name) {
+            None => {
+                fields.push(field);
+                arrays.push(empty);
+            }
+            Some(&i) => {
+                let nulls = arrays[i].logical_nulls().map_or(0, |nulls| nulls.null_count());
+                if nulls == num_rows {
+                    fields[i] = field;
+                    arrays[i] = empty;
+                }
+            }
+        }
+    }
+    // The row count is given so that a table with no columns keeps it.
+    let options = RecordBatchOptions::new().with_row_count(Some(num_rows));
+    let batch = RecordBatch::try_new_with_options(Arc::new(Schema::new(fields)), arrays, &options)
+        .map_err(|e| ChartError::DataError(format!("declared columns: {e}")))?;
+    Ok(DataTable::from_record_batch(batch))
+}
 
 /// Type-preserving columnar data backed by Arrow RecordBatch.
 ///
@@ -328,6 +369,14 @@ impl DataTable {
     /// Get a column by name.
     fn column(&self, field: &str) -> Option<&ArrayRef> {
         self.field_index.get(field).map(|&i| self.batch.column(i))
+    }
+
+    /// Whether `row` exists and holds a value, of any type, in `field`.
+    pub fn has_value(&self, row: usize, field: &str) -> bool {
+        row < self.num_rows()
+            && self.column(field).is_some_and(|column| {
+                column.logical_nulls().is_none_or(|nulls| nulls.is_valid(row))
+            })
     }
 
     /// Extract an f64 value from a specific row and field.

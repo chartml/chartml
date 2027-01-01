@@ -6,11 +6,22 @@
 //! aggregate query, ordering the result by that column, and then stripping
 //! it from the final output.
 
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use arrow::array::RecordBatch;
+use arrow::datatypes::{DataType, SchemaRef};
 use chartml_core::error::ChartError;
 use chartml_core::spec::AggregateSpec;
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion::common::DFSchema;
+use datafusion::functions::core::expr_fn::nullif;
+use datafusion::logical_expr::expr_rewriter::NamePreserver;
+use datafusion::logical_expr::{cast, Aggregate, Expr, ExprSchemable, LogicalPlan, Operator};
 use datafusion::prelude::*;
 
 use crate::sql_builder;
+use crate::stages::collect_with_schema;
 use crate::statements::run_statement;
 
 /// Name of the synthetic row-number column injected for insertion-order
@@ -48,26 +59,9 @@ async fn register_numbered_source(
     let df = run_statement(ctx, &sql)
         .await
         .map_err(|e| ChartError::DataError(format!("Row-number SQL error: {}", e)))?;
-    let batches = df
-        .collect()
+    let (schema, batches) = collect_with_schema(df)
         .await
         .map_err(|e| ChartError::DataError(format!("Row-number collect error: {}", e)))?;
-
-    let schema = match batches.first() {
-        Some(b) => b.schema(),
-        None => {
-            // Source is empty — register an empty table and return.
-            let empty = arrow::datatypes::Schema::empty();
-            let mem = datafusion::datasource::MemTable::try_new(
-                std::sync::Arc::new(empty),
-                vec![vec![]],
-            )
-            .map_err(|e| ChartError::DataError(format!("MemTable error: {}", e)))?;
-            ctx.register_table(&numbered_name, std::sync::Arc::new(mem))
-                .map_err(|e| ChartError::DataError(format!("Register error: {}", e)))?;
-            return Ok(numbered_name);
-        }
-    };
 
     let mem = datafusion::datasource::MemTable::try_new(schema, vec![batches])
         .map_err(|e| ChartError::DataError(format!("MemTable error: {}", e)))?;
@@ -110,8 +104,8 @@ async fn execute_plain(
     output_table: &str,
 ) -> Result<String, ChartError> {
     let sql = sql_builder::build_aggregate_sql(current_table, spec);
-    let batches = run_sql(ctx, &sql).await?;
-    register_batches(ctx, output_table, batches).await
+    let (schema, batches) = run_aggregate(ctx, &sql, spec).await?;
+    register_batches(ctx, output_table, schema, batches).await
 }
 
 /// Insertion-order-preserving path.
@@ -140,12 +134,12 @@ async fn execute_with_insertion_order(
     let order_expr = format!("\"{}\"", ROW_NUM_COL);
     let augmented_sql = inject_insertion_order(&base_sql, &select_expr, &order_expr);
 
-    let batches = run_sql(ctx, &augmented_sql).await?;
+    let (schema, batches) = run_aggregate(ctx, &augmented_sql, spec).await?;
 
     // Step 4 — strip the __row_num__ column
-    let batches = strip_column(&batches, ROW_NUM_COL)?;
+    let (schema, batches) = strip_column(&schema, &batches, ROW_NUM_COL)?;
 
-    register_batches(ctx, output_table, batches).await
+    register_batches(ctx, output_table, schema, batches).await
 }
 
 /// Inject an insertion-order column into an aggregate SQL statement.
@@ -185,63 +179,172 @@ fn inject_insertion_order(sql: &str, order_alias: &str, order_expr: &str) -> Str
     result
 }
 
-/// Execute a SQL statement and return the collected record batches.
-async fn run_sql(
+/// Execute an aggregate statement, its divisions made to give ratios.
+async fn run_aggregate(
     ctx: &SessionContext,
     sql: &str,
-) -> Result<Vec<arrow::array::RecordBatch>, ChartError> {
-    let df = run_statement(ctx, sql)
-        .await
-        .map_err(|e| ChartError::DataError(format!("Aggregate stage SQL error: {}", e)))?;
-    df.collect()
-        .await
-        .map_err(|e| ChartError::DataError(format!("Aggregate stage collect error: {}", e)))
+    spec: &AggregateSpec,
+) -> Result<(SchemaRef, Vec<RecordBatch>), ChartError> {
+    let query = statement(ctx, sql).await?;
+    let (state, plan) = query.into_parts();
+    let mut input = None;
+    let mut divides = false;
+    plan.apply(|node| {
+        if let LogicalPlan::Aggregate(aggregate) = node {
+            input = Some(aggregate.input.as_ref().clone());
+        }
+        node.apply_expressions(|expr| {
+            divides |= expr.exists(|e| Ok(is_division(e)))?;
+            Ok(TreeNodeRecursion::Continue)
+        })
+    })
+    .map_err(sql_error)?;
+    if !divides {
+        return collect(DataFrame::new(state, plan)).await;
+    }
+    // Measures with no dimensions give a row even when no row reaches them.
+    let over_no_rows = match input {
+        Some(input) if spec.dimensions.is_empty() => {
+            let rows = DataFrame::new(state.clone(), input).count().await;
+            rows.map_err(collect_error)? == 0
+        }
+        _ => false,
+    };
+    let measures: HashSet<&str> = spec.measures.iter().map(|m| m.name.as_str()).collect();
+    let plan = ratios(plan, &measures, over_no_rows).map_err(sql_error)?;
+    collect(DataFrame::new(state, plan)).await
 }
 
-/// Remove a column by name from every batch.
+fn is_division(expr: &Expr) -> bool {
+    matches!(expr, Expr::BinaryExpr(binary) if binary.op == Operator::Divide)
+}
+
+/// `plan` with the divisions of its measures giving ratios. Whole numbers divide
+/// into decimals, with no value for a divisor of 0, where this engine would drop
+/// the fraction or fail. Over no rows every divisor of 0 gives no value. What
+/// chooses and groups the input rows is left as it is.
+fn ratios(
+    plan: LogicalPlan,
+    measures: &HashSet<&str>,
+    over_no_rows: bool,
+) -> datafusion::error::Result<LogicalPlan> {
+    plan.transform_up(|node| {
+        let schema = match node.inputs().first() {
+            Some(input) => Arc::clone(input.schema()),
+            None => Arc::clone(node.schema()),
+        };
+        // Other parts of the plan read an expression by its name, which stays.
+        let names = NamePreserver::new(&node);
+        let divided = |expr: Expr| -> datafusion::error::Result<Transformed<Expr>> {
+            let name = names.save(&expr);
+            let divided = expr.transform_up(|expr| divide(expr, &schema, over_no_rows))?;
+            Ok(divided.update_data(|expr| name.restore(expr)))
+        };
+        let node = match node {
+            LogicalPlan::Aggregate(aggregate) => {
+                let aggregated = aggregate
+                    .aggr_expr
+                    .into_iter()
+                    .map(|expr| divided(expr).map(|expr| expr.data))
+                    .collect::<datafusion::error::Result<Vec<_>>>()?;
+                let aggregate =
+                    Aggregate::try_new(aggregate.input, aggregate.group_expr, aggregated)?;
+                Transformed::yes(LogicalPlan::Aggregate(aggregate))
+            }
+            // `HAVING` is the filter on the results of the aggregate.
+            LogicalPlan::Filter(ref filter)
+                if matches!(filter.input.as_ref(), LogicalPlan::Aggregate(_)) =>
+            {
+                node.map_expressions(divided)?
+            }
+            LogicalPlan::Projection(_) => node.map_expressions(|expr| match &expr {
+                Expr::Alias(alias) if measures.contains(alias.name.as_str()) => divided(expr),
+                _ => Ok(Transformed::no(expr)),
+            })?,
+            other => Transformed::no(other),
+        };
+        node.map_data(LogicalPlan::recompute_schema)
+    })
+    .map(|transformed| transformed.data)
+}
+
+/// The division `expr` as [`ratios`] describes it; any other `expr` as it is.
+fn divide(
+    expr: Expr,
+    schema: &DFSchema,
+    over_no_rows: bool,
+) -> datafusion::error::Result<Transformed<Expr>> {
+    let Expr::BinaryExpr(mut binary) = expr else {
+        return Ok(Transformed::no(expr));
+    };
+    if binary.op != Operator::Divide {
+        return Ok(Transformed::no(Expr::BinaryExpr(binary)));
+    }
+    let whole =
+        binary.left.get_type(schema)?.is_integer() && binary.right.get_type(schema)?.is_integer();
+    if !whole && !over_no_rows {
+        return Ok(Transformed::no(Expr::BinaryExpr(binary)));
+    }
+    if whole {
+        binary.left = Box::new(cast(*binary.left, DataType::Float64));
+    }
+    binary.right = Box::new(nullif(*binary.right, lit(0_i64)));
+    Ok(Transformed::yes(Expr::BinaryExpr(binary)))
+}
+
+fn sql_error(e: datafusion::error::DataFusionError) -> ChartError {
+    ChartError::DataError(format!("Aggregate stage SQL error: {}", e))
+}
+
+fn collect_error(e: datafusion::error::DataFusionError) -> ChartError {
+    ChartError::DataError(format!("Aggregate stage collect error: {}", e))
+}
+
+/// Parse and plan a SQL statement.
+async fn statement(ctx: &SessionContext, sql: &str) -> Result<DataFrame, ChartError> {
+    run_statement(ctx, sql).await.map_err(sql_error)
+}
+
+async fn collect(query: DataFrame) -> Result<(SchemaRef, Vec<RecordBatch>), ChartError> {
+    collect_with_schema(query).await.map_err(collect_error)
+}
+
+/// Remove a column by name from the schema and every batch.
 fn strip_column(
-    batches: &[arrow::array::RecordBatch],
+    schema: &SchemaRef,
+    batches: &[RecordBatch],
     col_name: &str,
-) -> Result<Vec<arrow::array::RecordBatch>, ChartError> {
-    batches
+) -> Result<(SchemaRef, Vec<RecordBatch>), ChartError> {
+    let idx = schema.index_of(col_name).map_err(|e| {
+        ChartError::DataError(format!(
+            "Cannot find column '{}' to strip: {}",
+            col_name, e
+        ))
+    })?;
+    let mut fields = schema.fields().to_vec();
+    fields.remove(idx);
+    let schema = std::sync::Arc::new(arrow::datatypes::Schema::new_with_metadata(
+        fields,
+        schema.metadata().clone(),
+    ));
+    let batches = batches
         .iter()
         .map(|batch| {
-            let schema = batch.schema();
-            let idx = schema.index_of(col_name).map_err(|e| {
-                ChartError::DataError(format!(
-                    "Cannot find column '{}' to strip: {}",
-                    col_name, e
-                ))
-            })?;
             let mut batch = batch.clone();
             batch.remove_column(idx);
-            Ok(batch)
+            batch
         })
-        .collect()
+        .collect();
+    Ok((schema, batches))
 }
 
 /// Register record batches as a named in-memory table.
 async fn register_batches(
     ctx: &SessionContext,
     table_name: &str,
-    batches: Vec<arrow::array::RecordBatch>,
+    schema: SchemaRef,
+    batches: Vec<RecordBatch>,
 ) -> Result<String, ChartError> {
-    let schema = if let Some(first) = batches.first() {
-        first.schema()
-    } else {
-        let empty_schema = arrow::datatypes::Schema::empty();
-        let mem_table = datafusion::datasource::MemTable::try_new(
-            std::sync::Arc::new(empty_schema),
-            vec![vec![]],
-        )
-        .map_err(|e| ChartError::DataError(format!("Aggregate stage MemTable error: {}", e)))?;
-        ctx.register_table(table_name, std::sync::Arc::new(mem_table))
-            .map_err(|e| {
-                ChartError::DataError(format!("Aggregate stage register error: {}", e))
-            })?;
-        return Ok(table_name.to_string());
-    };
-
     let mem_table = datafusion::datasource::MemTable::try_new(schema, vec![batches])
         .map_err(|e| ChartError::DataError(format!("Aggregate stage MemTable error: {}", e)))?;
 

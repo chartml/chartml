@@ -1,3 +1,4 @@
+use crate::lookup::{first_rows, first_series_rows, first_series_values, positions, stacks};
 use chartml_core::data::DataTable;
 use chartml_core::element::{paint_class, ChartElement, ElementData, TextAnchor, TextRole, TextStyle, Transform, ViewBox, emit_dot_halo_if_enabled};
 use chartml_core::error::ChartError;
@@ -8,11 +9,11 @@ use chartml_core::scales::{ScaleBand, ScaleLinear};
 use chartml_core::layout::adaptive_tick_count;
 use chartml_core::spec::{ChartMode, Orientation};
 
-use chartml_core::layout::labels::{LabelStrategy, LabelStrategyConfig, TextMetrics, measure_text};
+use chartml_core::layout::labels::{TextMetrics, measure_text};
 
-use chartml_core::layout::legend::{LegendBlock, LegendConfig, LegendMark};
+use chartml_core::layout::legend::{LegendBlock, LegendConfig, LegendMark, LegendPosition};
 
-use crate::helpers::{cartesian_grid, bar_data_label, horizontal_label_position, point_data_labels, DATA_LABEL_OFFSET, emit_zero_line_if_crosses, format_value, generate_annotations, generate_x_axis, generate_x_axis_numeric, generate_x_axis_with_display, generate_y_axis_with_display, generate_y_axis_numeric, generate_y_axis_numeric_right, get_color_field, get_data_labels_config, get_field_name, get_x_format, get_y_axis_bounds, get_y_format, offset_element};
+use crate::helpers::{CATEGORY_NAME_OFFSET, make_room_for_rotated_labels, shortest_names_margin, RotatedLabels, cartesian_grid, bar_data_label, horizontal_label_position, point_data_labels, DATA_LABEL_OFFSET, emit_zero_line_if_crosses, format_value, generate_annotations, generate_x_axis, generate_x_axis_numeric, generate_x_axis_with_display, generate_y_axis_with_display, generate_y_axis_numeric, generate_y_axis_numeric_right, get_color_field, get_data_labels_config, get_field_name, get_x_format, get_y_axis_bounds, get_y_format, offset_element};
 
 /// Position of a bar segment within a stacked bar group.
 ///
@@ -287,14 +288,45 @@ pub(crate) fn build_bar_element(
     }
 }
 
+/// Stacks each category's positive values up from zero and its negative ones
+/// down from it, so that no segment covers another. `values` holds the pairs of
+/// category and series to stack, as [`StackLayout::layout_present`] takes them.
+///
+/// [`StackLayout::layout_present`]: chartml_core::layout::stack::StackLayout::layout_present
+fn stack_by_sign(
+    categories: &[String],
+    series_names: &[String],
+    values: &[Vec<(usize, f64)>],
+) -> Vec<chartml_core::layout::stack::StackedPoint> {
+    use chartml_core::layout::stack::StackLayout;
+    let side = |keep: fn(f64) -> f64| {
+        let kept: Vec<Vec<(usize, f64)>> = values
+            .iter()
+            .map(|stack| stack.iter().map(|&(series, v)| (series, keep(v))).collect())
+            .collect();
+        StackLayout::new().layout_present(categories, series_names, &kept)
+    };
+    side(|v| v.max(0.0))
+        .into_iter()
+        .zip(side(|v| v.min(0.0)))
+        .map(|(above, below)| if below.value < 0.0 { below } else { above })
+        .collect()
+}
+
+fn sum_below_zero(values: &[f64]) -> f64 {
+    values.iter().map(|v| v.min(0.0)).sum()
+}
+
 /// Compute a map from `(category_key, series_name)` to `StackPosition` for
 /// a set of stacked points.
 ///
-/// For each category, we find the non-zero-height segments and assign:
+/// For each category, we find the non-zero-height segments on each side of
+/// zero and assign:
 /// - Single non-zero segment → `Only`
-/// - First non-zero (lowest y0) → `Bottom`
-/// - Last non-zero (highest y1) → `Top`
+/// - Nearest to zero → `Bottom`
+/// - Furthest from zero → `Top`
 /// - Everything in between → `Middle`
+/// - In a category with both signs, only the furthest on each side → `Top`
 /// - Zero-value segments → `Middle` (they produce degenerate/invisible bars)
 fn compute_stack_positions(
     stacked_points: &[chartml_core::layout::stack::StackedPoint],
@@ -320,39 +352,30 @@ fn compute_stack_positions(
             .filter(|(_, y0, y1, _)| (y1 - y0).abs() > 1e-9)
             .collect();
 
-        let non_zero_count = non_zero.len();
+        // Each side of zero is a stack of its own.
+        let mixed = non_zero.iter().any(|(_, _, _, v)| *v > 0.0) && non_zero.iter().any(|(_, _, _, v)| *v < 0.0);
 
-        for (series, y0, y1, _) in segments {
-            let is_non_zero = (y1 - y0).abs() > 1e-9;
-            let pos = if !is_non_zero {
+        for (series, y0, y1, value) in segments {
+            let side: Vec<_> = non_zero.iter().filter(|(_, _, _, v)| (*v < 0.0) == (*value < 0.0)).collect();
+            // The top is the segment reaching furthest from zero, the bottom
+            // the one starting nearest to it.
+            let is_top = side.iter().all(|(_, _, other_y1, _)| y1.abs() >= other_y1.abs() - 1e-9);
+            let is_bottom = side.iter().all(|(_, other_y0, _, _)| y0.abs() <= other_y0.abs() + 1e-9);
+            let pos = if (y1 - y0).abs() <= 1e-9 {
                 // Zero-height segments get no rounding (they're invisible anyway)
                 StackPosition::Middle
-            } else if non_zero_count == 1 {
+            } else if mixed {
+                // Nothing is rounded at zero, where the two sides meet.
+                if is_top { StackPosition::Top } else { StackPosition::Middle }
+            } else if side.len() == 1 || (is_top && is_bottom) {
                 StackPosition::Only
+            } else if is_bottom {
+                StackPosition::Bottom
+            } else if is_top {
+                StackPosition::Top
             } else {
-                // Find the position of this series among the non-zero ones.
-                // The "bottom" is the one with the smallest y0, the "top" has
-                // the largest y1.
-                let is_bottom = non_zero
-                    .iter()
-                    .all(|(_, other_y0, _, _)| *y0 <= *other_y0 + 1e-9);
-                let is_top = non_zero
-                    .iter()
-                    .all(|(_, _, other_y1, _)| *y1 >= *other_y1 - 1e-9);
-
-                if is_bottom && is_top {
-                    // Should not happen with non_zero_count > 1 under normal
-                    // circumstances, but be defensive
-                    StackPosition::Only
-                } else if is_bottom {
-                    StackPosition::Bottom
-                } else if is_top {
-                    StackPosition::Top
-                } else {
-                    StackPosition::Middle
-                }
+                StackPosition::Middle
             };
-
             positions.insert((key.clone(), series.clone()), pos);
         }
     }
@@ -526,15 +549,7 @@ pub fn render_bar(data: &DataTable, config: &ChartConfig) -> Result<ChartElement
     let formatted_for_strategy = crate::helpers::format_display_labels(raw_for_strategy, x_format.as_deref());
     let x_extra_margin = if !is_horizontal {
         let estimated_width = config.width - 80.0;
-        let label_strategy_config = LabelStrategyConfig {
-            text_metrics: TextMetrics::from_theme_axis_label(&config.theme),
-            ..LabelStrategyConfig::default()
-        };
-        let x_strategy = LabelStrategy::determine(&formatted_for_strategy, estimated_width, &label_strategy_config);
-        match &x_strategy {
-            LabelStrategy::Rotated { margin, .. } => *margin,
-            _ => 0.0,
-        }
+        crate::helpers::rotated_label_margin(&formatted_for_strategy, estimated_width, &config.theme)
     } else {
         0.0
     };
@@ -543,21 +558,15 @@ pub fn render_bar(data: &DataTable, config: &ChartConfig) -> Result<ChartElement
     // JS computes finalMarginLeft from actual y-axis tick label widths; we approximate here.
     let (prelim_data_min, prelim_data_max): (f64, f64) = if let Some(ref color_f) = color_field {
         if is_stacked {
-            let groups = data.group_by(color_f);
             let series_names = data.unique_values(color_f);
-            let stacked_vals: Vec<f64> = categories.iter().map(|cat| {
-                series_names.iter().map(|s| {
-                    groups.get(s).and_then(|series_data| {
-                        (0..series_data.num_rows()).find_map(|i| {
-                            if series_data.get_string(i, &category_field).as_deref() == Some(cat.as_str()) {
-                                series_data.get_f64(i, &value_field)
-                            } else {
-                                None
-                            }
-                        })
-                    }).unwrap_or(0.0)
-                }).sum::<f64>()
-            }).collect();
+            let series_values = first_series_values(data, &category_field, color_f, &value_field);
+            let stacked_vals: Vec<f64> = stacks(&categories, &series_names, &series_values, |&v| v)
+                .iter()
+                .flat_map(|stack| {
+                    let values: Vec<f64> = stack.iter().map(|&(_, value)| value).collect();
+                    [sum_below_zero(&values), values.iter().map(|v| v.max(0.0)).sum()]
+                })
+                .collect();
             let mn = stacked_vals.iter().cloned().fold(f64::INFINITY, f64::min);
             let mx = stacked_vals.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
             (mn, mx)
@@ -594,17 +603,6 @@ pub fn render_bar(data: &DataTable, config: &ChartConfig) -> Result<ChartElement
         display.to_vec()
     };
 
-    // Lay out the legend first so the margins keep room for it.
-    let legend = match color_field {
-        Some(ref color_f) => LegendBlock::for_series(
-            config,
-            &data.unique_values(color_f),
-            &config.colors,
-            LegendConfig::for_theme(&config.theme),
-        )?,
-        None => None,
-    };
-
     // Step 2: Calculate margins including rotation
     let has_x_axis_label = config.visualize.axes.as_ref()
         .and_then(|a| a.x.as_ref())
@@ -630,15 +628,41 @@ pub fn render_bar(data: &DataTable, config: &ChartConfig) -> Result<ChartElement
         axis_label_metrics: TextMetrics::from_theme_axis_label(&config.theme),
         ..Default::default()
     };
-    if let Some(ref legend) = legend {
-        legend.reserve().apply_to(&mut margin_config);
+    // Horizontal bars carry their category names at the left, where long ones
+    // would leave the bars no width: names get at most half of it.
+    if is_horizontal {
+        margin_config.max_left_margin = margin_config.max_left_margin.min(config.width / 2.0);
     }
+    let series = color_field.as_ref().map(|field| data.unique_values(field)).unwrap_or_default();
+    margin_config.labels_above_marks =
+        !is_horizontal && color_field.is_none() && get_data_labels_config(config).is_some_and(|dl| dl.show == Some(true));
+    let plot_estimate = calculate_margins(&margin_config).inner_width(config.width);
+    let legend = LegendBlock::fitted(
+        config,
+        &series,
+        &config.colors,
+        LegendConfig::for_theme(&config.theme),
+        &mut margin_config,
+        if is_horizontal { 0.0 } else { shortest_names_margin(&formatted_for_strategy, plot_estimate, has_x_axis_label, &config.theme) },
+    )?;
     let mut margins = calculate_margins(&margin_config);
+    // Horizontal bars have no x labels to rotate: theirs are the value ticks.
+    let label_width = if is_horizontal {
+        None
+    } else {
+        Some(make_room_for_rotated_labels(&mut margins, &RotatedLabels {
+            chart_width: config.width,
+            categories: &categories,
+            labels: &formatted_for_strategy,
+            margin_config: &margin_config,
+            theme: &config.theme,
+        }))
+    };
     // Horizontal single-series value labels sit past the bar end by default;
     // keep room on the right for the widest one.
     if is_horizontal && color_field.is_none() {
         if let Some(dl) = get_data_labels_config(config)
-            .filter(|dl| dl.show == Some(true) && horizontal_label_position(dl.position.as_deref(), 0.0).2)
+            .filter(|dl| dl.show == Some(true) && horizontal_label_position(dl.position.as_deref(), 0.0, 0.0).2)
         {
             let metrics = TextMetrics::from_theme_data_label(&config.theme, dl.font_size);
             let widest = (0..data.num_rows())
@@ -712,7 +736,12 @@ pub fn render_bar(data: &DataTable, config: &ChartConfig) -> Result<ChartElement
     // Axes (use domain_min/domain_max instead of 0.0/value_max)
     let axis_elements = if is_horizontal {
         // Category y-axis: generate at x=0 relative, then offset by margins.left
-        let x_axis = generate_y_axis_with_display(&categories, display_labels.as_deref(), (0.0, inner_height), 0.0, None, &config.theme);
+        let legend_beside = legend
+            .as_ref()
+            .filter(|l| l.placement.position == LegendPosition::Left)
+            .map_or(0.0, |l| l.reserve().side_inset());
+        let names_width = margins.left - legend_beside - CATEGORY_NAME_OFFSET;
+        let x_axis = generate_y_axis_with_display(&categories, display_labels.as_deref(), (0.0, inner_height), 0.0, names_width, &config.theme);
         let y_axis = generate_x_axis_numeric(&crate::helpers::XAxisNumericParams {
             domain: (domain_min, domain_max),
             range: (0.0, inner_width),
@@ -749,7 +778,7 @@ pub fn render_bar(data: &DataTable, config: &ChartConfig) -> Result<ChartElement
             display_label_overrides: display_labels.as_deref(),
             range: (0.0, inner_width),
             y_position: margins.top + inner_height,
-            available_width: inner_width,
+            available_width: label_width.unwrap_or(inner_width),
             x_format: x_format.as_deref(),
             chart_height: Some(inner_height),
             grid: &grid,
@@ -882,6 +911,17 @@ fn render_single_series_bars(
         // Match JS: barHeight = min(bandwidth, 40), centered in band
         let bar_render_height = band.bandwidth().min(40.0);
         let y_inset = (band.bandwidth() - bar_render_height) / 2.0;
+        // Zero, or the end of the axis nearest to it.
+        let zero_x = linear.map(0.0_f64.max(domain_min).min(effective_max));
+        // A negative bar's label goes past its end only if every one of them
+        // fits before the names; otherwise they all sit just across zero.
+        let negative_labels_fit = get_data_labels_config(config).is_none_or(|dl| {
+            let metrics = TextMetrics::from_theme_data_label(&config.theme, dl.font_size);
+            (0..data.num_rows()).filter_map(|i| data.get_f64(i, value_field)).filter(|v| *v < 0.0).all(|v| {
+                let width = measure_text(&format_value(v, dl.format.as_deref().or(y_fmt_ref)), &metrics);
+                linear.map(v) - DATA_LABEL_OFFSET - width >= 0.0
+            })
+        });
 
         for i in 0..data.num_rows() {
             let cat = match data.get_string(i, category_field) {
@@ -895,13 +935,15 @@ fn render_single_series_bars(
                 Some(y) => y,
                 None => continue,
             };
-            let bar_width = linear.map(val);
+            // Clamped so that a value below an explicit axis minimum does not
+            // draw into the names, nor a negative one past an explicit maximum.
+            let end_x = linear.map(if val < 0.0 { val.max(domain_min).min(effective_max) } else { val.max(domain_min) });
 
             elements.push(build_bar_element(
                 BarRectSpec {
-                    x: 0.0,
+                    x: zero_x.min(end_x),
                     y: y + y_inset,
-                    width: bar_width,
+                    width: (end_x - zero_x).abs(),
                     height: bar_render_height,
                     is_horizontal: true,
                     is_negative: val < 0.0,
@@ -918,7 +960,10 @@ fn render_single_series_bars(
             // default, in its middle (`center`) or inside its start (`bottom`),
             // the horizontal counterparts of the vertical positions.
             if let Some(dl) = get_data_labels_config(config).filter(|dl| dl.show == Some(true)) {
-                let (label_x, anchor, _) = horizontal_label_position(dl.position.as_deref(), bar_width);
+                let (mut label_x, mut anchor, outside) = horizontal_label_position(dl.position.as_deref(), zero_x, end_x);
+                if outside && val < 0.0 && !negative_labels_fit {
+                    (label_x, anchor) = (zero_x + DATA_LABEL_OFFSET, TextAnchor::Start);
+                }
                 elements.push(bar_data_label(
                     (label_x, y + band.bandwidth() / 2.0),
                     anchor,
@@ -1018,41 +1063,21 @@ fn render_multi_series_bars(
     use chartml_core::layout::stack::{StackLayout, StackOffset};
 
     let series_names = data.unique_values(color_field);
-    let groups = data.group_by(color_field);
+    let series_positions = positions(&series_names);
 
     let mut elements = Vec::new();
 
     if is_stacked {
-        // Build values matrix: values[series_idx][category_idx]
-        let mut values_matrix: Vec<Vec<f64>> = Vec::new();
-        for series in &series_names {
-            let mut series_vals = Vec::new();
-            let series_data = groups.get(series);
-            for cat in categories {
-                let val = series_data
-                    .map(|sd| {
-                        (0..sd.num_rows())
-                            .find_map(|i| {
-                                if sd.get_string(i, category_field).as_deref() == Some(cat.as_str()) {
-                                    sd.get_f64(i, value_field)
-                                } else {
-                                    None
-                                }
-                            })
-                            .unwrap_or(0.0)
-                    })
-                    .unwrap_or(0.0);
-                series_vals.push(val);
-            }
-            values_matrix.push(series_vals);
-        }
+        let series_values = first_series_values(data, category_field, color_field, value_field);
+        let present = stacks(categories, &series_names, &series_values, |&v| v);
+        // Every category has its column, with or without a segment in it.
+        let columns: &[String] = if series_names.is_empty() { &[] } else { categories };
 
-        let stack = if is_normalized {
-            StackLayout::new().offset(StackOffset::Normalize)
+        let stacked_points = if is_normalized {
+            StackLayout::new().offset(StackOffset::Normalize).layout_present(categories, &series_names, &present)
         } else {
-            StackLayout::new()
+            stack_by_sign(categories, &series_names, &present)
         };
-        let stacked_points = stack.layout(categories, &series_names, &values_matrix);
         let stack_positions = compute_stack_positions(&stacked_points);
 
         // For normalized mode, domain is 0-1; for regular stacked, use the raw max.
@@ -1076,7 +1101,8 @@ fn render_multi_series_bars(
             let y_inset = (band.bandwidth() - bar_render_height) / 2.0;
             let baseline_x = linear.map(effective_min.max(0.0));
 
-            let mut column_map: IndexMap<String, Vec<ChartElement>> = IndexMap::new();
+            let mut column_map: IndexMap<String, Vec<ChartElement>> =
+                columns.iter().map(|c| (c.clone(), Vec::new())).collect();
             for point in &stacked_points {
                 let y = match band.map(&point.key) {
                     Some(y) => y,
@@ -1086,7 +1112,7 @@ fn render_multi_series_bars(
                 let x_right = linear.map(point.y1);
                 let bar_width = (x_right - x_left).abs();
 
-                let series_idx = series_names.iter().position(|s| s == &point.series).unwrap_or(0);
+                let series_idx = series_positions.get(point.series.as_str()).copied().unwrap_or(0);
                 let fill = config
                     .colors
                     .get(series_idx)
@@ -1136,7 +1162,8 @@ fn render_multi_series_bars(
             let x_inset = (band.bandwidth() - bar_render_width) / 2.0;
             let baseline_y = linear.map(effective_min.max(0.0));
 
-            let mut column_map: IndexMap<String, Vec<ChartElement>> = IndexMap::new();
+            let mut column_map: IndexMap<String, Vec<ChartElement>> =
+                columns.iter().map(|c| (c.clone(), Vec::new())).collect();
             for point in &stacked_points {
                 let x = match band.map(&point.key) {
                     Some(x) => x,
@@ -1146,7 +1173,7 @@ fn render_multi_series_bars(
                 let y_bottom = linear.map(point.y0);
                 let bar_height = (y_bottom - y_top).abs();
 
-                let series_idx = series_names.iter().position(|s| s == &point.series).unwrap_or(0);
+                let series_idx = series_positions.get(point.series.as_str()).copied().unwrap_or(0);
                 let fill = config
                     .colors
                     .get(series_idx)
@@ -1161,7 +1188,7 @@ fn render_multi_series_bars(
                 column_map.entry(point.key.clone()).or_default().push(build_bar_element(
                     BarRectSpec {
                         x: x + x_inset,
-                        y: y_top,
+                        y: y_top.min(y_bottom),
                         width: bar_render_width,
                         height: bar_height,
                         is_horizontal: false,
@@ -1200,7 +1227,7 @@ fn render_multi_series_bars(
         // Build per-category series presence map (unique, insertion-ordered).
         // When color == category, each category has only 1 series; bars should
         // be sized and centered based on that local count, not the global one.
-        let mut category_series: std::collections::HashMap<String, Vec<String>> =
+        let mut category_series: std::collections::HashMap<String, indexmap::IndexSet<String>> =
             std::collections::HashMap::new();
         for i in 0..data.num_rows() {
             let cat = match data.get_string(i, category_field) {
@@ -1211,10 +1238,7 @@ fn render_multi_series_bars(
                 Some(s) => s,
                 None => continue,
             };
-            let present = category_series.entry(cat).or_default();
-            if !present.contains(&series) {
-                present.push(series);
-            }
+            category_series.entry(cat).or_default().insert(series);
         }
 
         if is_horizontal {
@@ -1251,11 +1275,11 @@ fn render_multi_series_bars(
                 let y_inset = (sub_band_height - bar_render_height) / 2.0;
 
                 let local_idx = local_series
-                    .and_then(|v| v.iter().position(|s| s == &series))
+                    .and_then(|v| v.get_index_of(&series))
                     .unwrap_or(0);
                 let y = y_base + local_idx as f64 * sub_band_height + y_inset;
 
-                let series_idx = series_names.iter().position(|s| s == &series).unwrap_or(0);
+                let series_idx = series_positions.get(series.as_str()).copied().unwrap_or(0);
 
                 let bar_left = linear.map(domain_min.max(0.0));
                 let bar_right = linear.map(val);
@@ -1323,11 +1347,11 @@ fn render_multi_series_bars(
                 let x_inset = (sub_band_width - bar_render_width) / 2.0;
 
                 let local_idx = local_series
-                    .and_then(|v| v.iter().position(|s| s == &series))
+                    .and_then(|v| v.get_index_of(&series))
                     .unwrap_or(0);
                 let x = x_base + local_idx as f64 * sub_band_width + x_inset;
 
-                let series_idx = series_names.iter().position(|s| s == &series).unwrap_or(0);
+                let series_idx = series_positions.get(series.as_str()).copied().unwrap_or(0);
 
                 let bar_top = linear.map(val);
                 let bar_bottom = linear.map(domain_min.max(0.0));
@@ -1342,7 +1366,7 @@ fn render_multi_series_bars(
                 elements.push(build_bar_element(
                     BarRectSpec {
                         x,
-                        y: bar_top,
+                        y: bar_top.min(bar_bottom),
                         width: bar_render_width,
                         height: bar_height,
                         is_horizontal: false,
@@ -1404,13 +1428,15 @@ fn combo_legend_entries(
     entries
 }
 
+/// The most of a combined chart's plot height given to rotated labels.
+const MOST_OF_PLOT_GIVEN_TO_COMBO_LABELS: f64 = 0.25;
+
 fn render_combo(
     data: &DataTable,
     config: &ChartConfig,
     fields: &[chartml_core::spec::FieldSpec],
 ) -> Result<ChartElement, ChartError> {
     use chartml_core::shapes::LineGenerator;
-    use chartml_core::layout::stack::StackLayout;
 
     let category_field = get_field_name(&config.visualize.columns)?;
     let categories = data.unique_values(&category_field);
@@ -1443,24 +1469,26 @@ fn render_combo(
 
     // Compute left-axis domain with D3-style nice rounding (Regressions 2 & 3).
     // When stacked with a color field, the domain max is the per-category sum of all series.
+    // How far below zero the deepest stack reaches.
+    let mut deepest_stack = 0.0_f64;
     let left_max = if let (true, Some(color_f)) = (is_stacked, color_field.as_ref()) {
         let color_series = data.unique_values(color_f);
+        let series_rows = first_series_rows(data, &category_field, color_f);
         let mut max_stack = 0.0_f64;
         for f in &left_fields {
             let Some(field_name) = f.field.as_deref() else { continue };
-            for cat in &categories {
-                let mut stack_total = 0.0_f64;
-                for series in &color_series {
-                    let val = (0..data.num_rows())
-                        .find(|&i| {
-                            data.get_string(i, &category_field).as_deref() == Some(cat.as_str())
-                                && data.get_string(i, color_f).as_deref() == Some(series.as_str())
-                        })
-                        .and_then(|i| data.get_f64(i, field_name))
-                        .unwrap_or(0.0);
-                    stack_total += val;
+            let value = |&i: &usize| data.get_f64(i, field_name).unwrap_or(0.0);
+            for stack in stacks(&categories, &color_series, &series_rows, value) {
+                let (mut stack_total, mut below_zero) = (0.0_f64, 0.0_f64);
+                for (_, val) in stack {
+                    stack_total += val.max(0.0);
+                    // Lines are not stacked: the raw minimum below covers them.
+                    if f.mark.as_deref().unwrap_or("bar") == "bar" {
+                        below_zero += val.min(0.0);
+                    }
                 }
                 max_stack = max_stack.max(stack_total);
+                deepest_stack = deepest_stack.min(below_zero);
             }
         }
         max_stack
@@ -1474,7 +1502,7 @@ fn render_combo(
     let left_data_min = left_fields.iter()
         .filter_map(|f| f.field.as_deref())
         .flat_map(|name| (0..data.num_rows()).filter_map(move |i| data.get_f64(i, name)))
-        .fold(0.0_f64, f64::min);
+        .fold(deepest_stack, f64::min);
     // Keep data_min at 0 when all values are non-negative (standard bar chart behavior)
     let left_data_min = if left_data_min >= 0.0 { 0.0 } else { left_data_min };
     let axes_left = config.visualize.axes.as_ref().and_then(|a| a.left.as_ref());
@@ -1502,13 +1530,12 @@ fn render_combo(
         .and_then(|a| a.x.as_ref())
         .and_then(|a| a.label.as_ref())
         .is_some();
-    // Lay out the legend first so the margins keep room for it.
+    // The legend's entries; it is laid out once the margins are known.
     let legend_entries = combo_legend_entries(data, config, fields, is_stacked, color_field.as_deref());
     let (names, colors): (Vec<String>, Vec<String>) =
         legend_entries.iter().map(|(n, c, _)| (n.clone(), c.clone())).unzip();
     // Combo legend items are spaced a little wider than the other charts'.
     let legend_config = LegendConfig { item_padding: 16.0, ..LegendConfig::for_theme(&config.theme) };
-    let legend = LegendBlock::for_series(config, &names, &colors, legend_config)?;
     let mut margin_config = MarginConfig {
         has_title: config.title.is_some(),
         // The left axis title is drawn left of the tick labels: reserve its room.
@@ -1522,9 +1549,46 @@ fn render_combo(
         axis_label_metrics: TextMetrics::from_theme_axis_label(&config.theme),
         ..Default::default()
     };
+    margin_config.labels_above_marks = fields.iter().filter_map(|f| f.data_labels.as_ref()).any(|dl| dl.show == Some(true));
+    // Labels that turn and would be cut get more room below the axis, decided
+    // for the plot width the side margins leave. It takes at most a quarter of
+    // the plot height the chart has without it, with its legend laid out in
+    // full; labels that do not fit even then are cut to the room. Four letters
+    // of each name get their room even where that is more than a quarter.
+    let display = crate::helpers::format_display_labels(&categories, x_format.as_deref());
+    let mut reserved = margin_config.clone();
+    if let Some(full) = LegendBlock::for_series(config, &names, &colors, legend_config.clone())? {
+        full.reserve().apply_to(&mut reserved);
+    }
+    let unrotated = calculate_margins(&reserved);
+    let plot_width = unrotated.inner_width(config.width);
+    let below = unrotated.bottom - reserved.bottom_legend_extent();
+    let shortest_names = shortest_names_margin(&display, plot_width, has_x_axis_label, &config.theme);
+    if crate::helpers::rotated_labels_are_cut(&display, plot_width, below, has_x_axis_label, &config.theme) {
+        margin_config.x_label_strategy_margin =
+            crate::helpers::rotated_label_margin(&display, plot_width, &config.theme)
+                .min(
+                    (unrotated.inner_height(config.height) * MOST_OF_PLOT_GIVEN_TO_COMBO_LABELS)
+                        .max(shortest_names - below),
+                );
+    }
+    let legend = LegendBlock::fitted(
+        config,
+        &names,
+        &colors,
+        legend_config,
+        &mut margin_config,
+        shortest_names,
+    )?;
     let legend_reserve = legend.as_ref().map(|l| l.reserve()).unwrap_or_default();
-    legend_reserve.apply_to(&mut margin_config);
-    let margins = calculate_margins(&margin_config);
+    let mut margins = calculate_margins(&margin_config);
+    let label_width = make_room_for_rotated_labels(&mut margins, &RotatedLabels {
+        chart_width: config.width,
+        categories: &categories,
+        labels: &display,
+        margin_config: &margin_config,
+        theme: &config.theme,
+    });
     let inner_width = margins.inner_width(config.width);
     let inner_height = margins.inner_height(config.height);
 
@@ -1549,7 +1613,7 @@ fn render_combo(
         display_label_overrides: None,
         range: (0.0, inner_width),
         y_position: margins.top + inner_height,
-        available_width: inner_width,
+        available_width: label_width,
         x_format: x_format.as_deref(),
         chart_height: Some(inner_height),
         grid: &grid,
@@ -1652,6 +1716,8 @@ fn render_combo(
     // Pre-compute stacked bar layout if stacking with color field
     let stacked_bar_rendered = if let (true, Some(color_f)) = (is_stacked, color_field.as_ref()) {
         let color_series = data.unique_values(color_f);
+        let color_positions = positions(&color_series);
+        let series_rows = first_series_rows(data, &category_field, color_f);
 
         // For each bar field, render stacked bars by color series
         for field_spec in fields.iter() {
@@ -1667,25 +1733,10 @@ fn render_combo(
                 y_fmt_ref
             };
 
-            // Build values matrix: values[series_idx][category_idx]
-            let mut values_matrix: Vec<Vec<f64>> = Vec::new();
-            for series in &color_series {
-                let mut series_vals = Vec::new();
-                for cat in &categories {
-                    let val = (0..data.num_rows())
-                        .find(|&i| {
-                            data.get_string(i, &category_field).as_deref() == Some(cat.as_str())
-                                && data.get_string(i, color_f).as_deref() == Some(series.as_str())
-                        })
-                        .and_then(|i| data.get_f64(i, field_name))
-                        .unwrap_or(0.0);
-                    series_vals.push(val);
-                }
-                values_matrix.push(series_vals);
-            }
+            let value = |&i: &usize| data.get_f64(i, field_name).unwrap_or(0.0);
+            let present = stacks(&categories, &color_series, &series_rows, value);
 
-            let stack = StackLayout::new();
-            let stacked_points = stack.layout(&categories, &color_series, &values_matrix);
+            let stacked_points = stack_by_sign(&categories, &color_series, &present);
             let combo_stack_positions = compute_stack_positions(&stacked_points);
 
             let bar_render_width = bandwidth.min(max_bar_width);
@@ -1698,7 +1749,7 @@ fn render_combo(
                 let y_bottom = scale.map(point.y0);
                 let bar_height = (y_bottom - y_top).abs();
 
-                let series_idx = color_series.iter().position(|s| s == &point.series).unwrap_or(0);
+                let series_idx = color_positions.get(point.series.as_str()).copied().unwrap_or(0);
                 let fill = config.colors.get(series_idx).cloned().unwrap_or_else(|| "#2E7D9A".to_string());
 
                 let sp = combo_stack_positions
@@ -1709,7 +1760,7 @@ fn render_combo(
                 mark_elements.push(build_bar_element(
                     BarRectSpec {
                         x: x + x_inset + margins.left,
-                        y: y_top + margins.top,
+                        y: y_top.min(y_bottom) + margins.top,
                         width: bar_render_width,
                         height: bar_height,
                         is_horizontal: false,
@@ -1815,9 +1866,10 @@ fn render_combo(
             _ => {
                 let mut points = Vec::new();
                 let mut point_data = Vec::new();
+                let category_rows = first_rows(data, &category_field);
                 for cat in &categories {
-                    let row_i = match (0..data.num_rows()).find(|&i| data.get_string(i, &category_field).as_deref() == Some(cat.as_str())) {
-                        Some(i) => i, None => continue,
+                    let row_i = match category_rows.get(cat) {
+                        Some(&i) => i, None => continue,
                     };
                     let val = match data.get_f64(row_i, field_name) { Some(v) => v, None => continue };
                     let x = match band.map(cat) { Some(x) => x + bandwidth / 2.0, None => continue };

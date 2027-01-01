@@ -1,12 +1,14 @@
 use chartml_core::data::DataTable;
 use chartml_core::element::{ChartElement, Dimensions};
 use chartml_core::error::ChartError;
+use chartml_core::no_data;
 use chartml_core::plugin::{ChartConfig, ChartRenderer};
 use chartml_core::spec::VisualizeSpec;
 
 mod bar;
 mod line;
 mod area;
+mod lookup;
 pub(crate) mod helpers;
 
 pub use bar::{bar_animation_origin, render_bar};
@@ -35,6 +37,10 @@ impl ChartRenderer for CartesianRenderer {
             "area" => area::render_area(data, config),
             other => Err(ChartError::UnknownChartType(other.to_string())),
         }
+    }
+
+    fn nothing_to_show(&self, data: &DataTable, config: &ChartConfig) -> Option<ChartElement> {
+        no_data::unplottable(data, config, no_data::Plotted::Every)
     }
 
     fn default_dimensions(&self, _spec: &VisualizeSpec) -> Option<Dimensions> {

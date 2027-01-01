@@ -2,10 +2,11 @@ use chartml_core::plugin::{ChartRenderer, ChartConfig};
 use chartml_core::data::DataTable;
 use chartml_core::element::*;
 use chartml_core::error::ChartError;
+use chartml_core::no_data;
 use chartml_core::shapes::{ArcGenerator, PieLayout};
 use chartml_core::spec::{VisualizeSpec, FieldRef};
 use chartml_core::layout::{
-    LegendBlock, LegendConfig, LegendMark, LegendOrientation, LegendPosition, LEGEND_GAP,
+    LegendBlock, LegendConfig, LegendMark, LegendOrientation, LegendPlacement, LegendPosition, LEGEND_GAP,
 };
 
 #[derive(Default)]
@@ -47,7 +48,14 @@ impl ChartRenderer for PieRenderer {
             .map(|i| config.colors.get(i % config.colors.len()).cloned().unwrap_or_else(|| "#999".to_string()))
             .collect();
         // A pie keys every slice, even a single one.
-        let legend = LegendBlock::for_chart(config, &labels, &legend_colors, LegendConfig::for_theme(&config.theme))?;
+        let mut legend_config = LegendConfig::for_theme(&config.theme);
+        let placement = LegendPlacement::from_style(config.visualize.style.as_ref())?;
+        if matches!(placement.position, LegendPosition::Top | LegendPosition::Bottom) {
+            let room = height / 2.0 - height * 0.05 - LEGEND_GAP;
+            let rows = (room / legend_config.row_height).floor().max(0.0) as usize;
+            legend_config.max_rows = legend_config.max_rows.min(rows);
+        }
+        let legend = LegendBlock::for_chart(config, &labels, &legend_colors, legend_config)?;
 
         // The pie fills what the legend leaves, less 40px all round. A legend
         // below or above keeps a 5% edge margin plus a 30px gap to the pie and
@@ -79,7 +87,17 @@ impl ChartRenderer for PieRenderer {
                 LegendPosition::None => (0.0, 0.0, width, height),
             },
         };
+        // The pie keeps at least half the chart's height: in a short or narrow chart the
+        // space around it gives way, to as little as 4px between it and the
+        // legend.
         let radius = (area_w.min(area_h) / 2.0) - 40.0;
+        let (start, end) = match &legend {
+            Some(l) if l.placement.position == LegendPosition::Bottom => (area_y, height - l.height - edge_margin),
+            Some(l) if l.placement.position == LegendPosition::Top => (l.height + edge_margin, height),
+            _ => (area_y, area_y + area_h),
+        };
+        let kept = (height / 4.0).min(area_w / 2.0 - 4.0).min((end - start) / 2.0 - 4.0);
+        let (radius, area_y, area_h) = if kept > radius { (kept, start, end - start) } else { (radius, area_y, area_h) };
         let inner_radius = if is_doughnut { radius * 0.5 } else { 0.0 };
         let cx = area_x + area_w / 2.0;
         let cy = area_y + area_h / 2.0;
@@ -144,6 +162,10 @@ impl ChartRenderer for PieRenderer {
             class: "chartml-chart chartml-pie-chart".to_string(),
             children,
         })
+    }
+
+    fn nothing_to_show(&self, data: &DataTable, config: &ChartConfig) -> Option<ChartElement> {
+        no_data::unplottable(data, config, no_data::Plotted::First)
     }
 
     fn default_dimensions(&self, _spec: &VisualizeSpec) -> Option<Dimensions> {

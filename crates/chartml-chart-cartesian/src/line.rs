@@ -1,3 +1,6 @@
+use crate::lookup::{first_rows, in_category_order, positions};
+use std::collections::HashMap;
+
 use chartml_core::data::DataTable;
 use chartml_core::element::{paint_class, ChartElement, ElementData, TextAnchor, TextRole, TextStyle, Transform, ViewBox, emit_dot_halo_if_enabled};
 use chartml_core::error::ChartError;
@@ -7,11 +10,11 @@ use chartml_core::layout::adaptive_tick_count;
 use chartml_core::scales::{ScaleBand, ScaleLinear};
 use chartml_core::shapes::LineGenerator;
 
-use chartml_core::layout::labels::{LabelStrategy, LabelStrategyConfig, TextMetrics};
+use chartml_core::layout::labels::TextMetrics;
 use chartml_core::layout::legend::{LegendBlock, LegendConfig};
 
 
-use crate::helpers::{cartesian_grid, point_data_labels, LegendMark, emit_zero_line_if_crosses, format_value, generate_annotations, generate_x_axis, generate_y_axis_numeric, generate_y_axis_numeric_right, get_color_field, get_field_name, get_x_format, get_y_format, offset_element};
+use crate::helpers::{make_room_for_rotated_labels, shortest_names_margin, RotatedLabels, cartesian_grid, point_data_labels, LegendMark, emit_zero_line_if_crosses, format_value, generate_annotations, generate_x_axis, generate_y_axis_numeric, generate_y_axis_numeric_right, get_color_field, get_field_name, get_x_format, get_y_format, offset_element};
 
 pub fn render_line(data: &DataTable, config: &ChartConfig) -> Result<ChartElement, ChartError> {
     use chartml_core::spec::{FieldRef, FieldRefItem, FieldSpec};
@@ -48,19 +51,18 @@ pub fn render_line(data: &DataTable, config: &ChartConfig) -> Result<ChartElemen
     };
 
     let color_field = get_color_field(config);
+    // A line per colour is looked up in its own series' rows.
+    let category_rows = if is_multi_field || color_field.is_none() {
+        first_rows(data, &category_field)
+    } else {
+        HashMap::new()
+    };
 
     // Step 1: Compute label strategy for margin estimation
     let estimated_width = config.width - 80.0;
     let x_format = get_x_format(config);
     let formatted_for_strategy = crate::helpers::format_display_labels(&categories, x_format.as_deref());
-    let x_strategy = LabelStrategy::determine(&formatted_for_strategy, estimated_width, &LabelStrategyConfig {
-        text_metrics: TextMetrics::from_theme_axis_label(&config.theme),
-        ..LabelStrategyConfig::default()
-    });
-    let x_extra_margin = match &x_strategy {
-        LabelStrategy::Rotated { margin, .. } => *margin,
-        _ => 0.0,
-    };
+    let x_extra_margin = crate::helpers::rotated_label_margin(&formatted_for_strategy, estimated_width, &config.theme);
 
     // Detect dual-axis: check if any multi-field spec has axis: "right"
     let has_right = is_multi_field && multi_fields.iter().any(|f| f.axis.as_deref() == Some("right"));
@@ -121,8 +123,7 @@ pub fn render_line(data: &DataTable, config: &ChartConfig) -> Result<ChartElemen
         None => vec![],
     };
 
-    // Lay out the legend first so the margins keep room for it, from the
-    // same entries it draws: one per field that draws a line (range marks
+    // The legend's entries, the same it draws: one per field that draws a line (range marks
     // render as shaded bands and fields without a value draw nothing), in
     // the field's colour; or one per colour series.
     let (legend_names, legend_colors): (Vec<String>, Vec<String>) = if is_multi_field {
@@ -130,7 +131,7 @@ pub fn render_line(data: &DataTable, config: &ChartConfig) -> Result<ChartElemen
             .filter(|(_, f)| f.mark.as_deref() != Some("range"))
             .filter(|(_, f)| {
                 let field = f.field.as_deref().unwrap_or("");
-                categories.iter().any(|cat| category_value(data, &category_field, cat, field).is_some())
+                categories.iter().any(|cat| category_value(data, &category_rows, cat, field).is_some())
             })
             .map(|(field_idx, f)| {
                 let label = f.label.clone().unwrap_or_else(|| f.field.clone().unwrap_or_default());
@@ -142,9 +143,6 @@ pub fn render_line(data: &DataTable, config: &ChartConfig) -> Result<ChartElemen
     } else {
         (vec![], vec![])
     };
-    let legend = LegendBlock::for_series(config, &legend_names, &legend_colors, LegendConfig::for_theme(&config.theme))?;
-    let legend_reserve = legend.as_ref().map(|l| l.reserve()).unwrap_or_default();
-
     let has_y_axis_label = config.visualize.axes.as_ref()
         .and_then(|a| a.left.as_ref())
         .and_then(|a| a.label.as_ref())
@@ -165,8 +163,28 @@ pub fn render_line(data: &DataTable, config: &ChartConfig) -> Result<ChartElemen
         axis_label_metrics: TextMetrics::from_theme_axis_label(&config.theme),
         ..Default::default()
     };
-    legend_reserve.apply_to(&mut margin_config);
-    let margins = calculate_margins(&margin_config);
+    // Colour series draw no data labels.
+    margin_config.labels_above_marks = (is_multi_field || color_field.is_none()) && multi_fields.iter().filter_map(|f| f.data_labels.as_ref())
+        .chain(crate::helpers::get_data_labels_config(config))
+        .any(|dl| dl.show == Some(true));
+    let plot_estimate = calculate_margins(&margin_config).inner_width(config.width);
+    let legend = LegendBlock::fitted(
+        config,
+        &legend_names,
+        &legend_colors,
+        LegendConfig::for_theme(&config.theme),
+        &mut margin_config,
+        shortest_names_margin(&formatted_for_strategy, plot_estimate, has_x_axis_label, &config.theme),
+    )?;
+    let legend_reserve = legend.as_ref().map(|l| l.reserve()).unwrap_or_default();
+    let mut margins = calculate_margins(&margin_config);
+    let label_width = make_room_for_rotated_labels(&mut margins, &RotatedLabels {
+        chart_width: config.width,
+        categories: &categories,
+        labels: &formatted_for_strategy,
+        margin_config: &margin_config,
+        theme: &config.theme,
+    });
 
     let inner_width = margins.inner_width(config.width);
     let inner_height = margins.inner_height(config.height);
@@ -191,7 +209,7 @@ pub fn render_line(data: &DataTable, config: &ChartConfig) -> Result<ChartElemen
         display_label_overrides: None,
         range: (0.0, inner_width),
         y_position: margins.top + inner_height,
-        available_width: inner_width,
+        available_width: label_width,
         x_format: x_format.as_deref(),
         chart_height: Some(inner_height),
         grid: &grid,
@@ -334,8 +352,8 @@ pub fn render_line(data: &DataTable, config: &ChartConfig) -> Result<ChartElemen
                     let mut area_points: Vec<(f64, f64, f64)> = Vec::new(); // (x, y_upper, y_lower)
 
                     for cat in &categories {
-                        let row_i = match (0..data.num_rows()).find(|&i| data.get_string(i, &category_field).as_deref() == Some(cat.as_str())) {
-                            Some(i) => i,
+                        let row_i = match category_rows.get(cat) {
+                            Some(&i) => i,
                             None => continue,
                         };
                         // Skip rows where bounds are null (historical data)
@@ -409,7 +427,7 @@ pub fn render_line(data: &DataTable, config: &ChartConfig) -> Result<ChartElemen
             for cat in &categories {
                 // Find the row for this category
                 // The value the legend counted this field's entry by.
-                let val = match category_value(data, &category_field, cat, field_name) {
+                let val = match category_value(data, &category_rows, cat, field_name) {
                     Some(v) => v,
                     None => continue,
                 };
@@ -487,6 +505,7 @@ pub fn render_line(data: &DataTable, config: &ChartConfig) -> Result<ChartElemen
         let series_names = data.unique_values(color_f);
         let groups = data.group_by(color_f);
 
+        let category_positions = positions(&categories);
         for (series_idx, series_name) in series_names.iter().enumerate() {
             let series_data = match groups.get(series_name) {
                 Some(d) => d,
@@ -495,14 +514,9 @@ pub fn render_line(data: &DataTable, config: &ChartConfig) -> Result<ChartElemen
 
             let mut points: Vec<(f64, f64)> = Vec::new();
             let mut point_data: Vec<(String, f64)> = Vec::new();
+            let series_rows = first_rows(series_data, &category_field);
 
-            for cat in &categories {
-                let row_i = match (0..series_data.num_rows()).find(|&i| {
-                    series_data.get_string(i, &category_field).as_deref() == Some(cat.as_str())
-                }) {
-                    Some(i) => i,
-                    None => continue,
-                };
+            for (cat, row_i) in in_category_order(&series_rows, &category_positions) {
                 let val = match series_data.get_f64(row_i, &value_field) {
                     Some(v) => v,
                     None => continue,
@@ -513,7 +527,7 @@ pub fn render_line(data: &DataTable, config: &ChartConfig) -> Result<ChartElemen
                 };
                 let y = linear.map(val);
                 points.push((x, y));
-                point_data.push((cat.clone(), val));
+                point_data.push((cat.to_string(), val));
             }
 
             if points.is_empty() {
@@ -574,10 +588,8 @@ pub fn render_line(data: &DataTable, config: &ChartConfig) -> Result<ChartElemen
         let mut point_data: Vec<(String, f64)> = Vec::new();
 
         for cat in &categories {
-            let row_i = match (0..data.num_rows()).find(|&i| {
-                data.get_string(i, &category_field).as_deref() == Some(cat.as_str())
-            }) {
-                Some(i) => i,
+            let row_i = match category_rows.get(cat) {
+                Some(&i) => i,
                 None => continue,
             };
             let val = match data.get_f64(row_i, &value_field) {
@@ -662,10 +674,13 @@ pub fn render_line(data: &DataTable, config: &ChartConfig) -> Result<ChartElemen
 /// A field's value for `cat`: from the first row of that category, as a
 /// multi-field line plots it. `None` when the category has no row or the
 /// value is missing.
-fn category_value(data: &DataTable, category_field: &str, cat: &str, field: &str) -> Option<f64> {
-    (0..data.num_rows())
-        .find(|&i| data.get_string(i, category_field).as_deref() == Some(cat))
-        .and_then(|i| data.get_f64(i, field))
+fn category_value(
+    data: &DataTable,
+    category_rows: &HashMap<String, usize>,
+    cat: &str,
+    field: &str,
+) -> Option<f64> {
+    category_rows.get(cat).and_then(|&i| data.get_f64(i, field))
 }
 
 /// A multi-field line's colour: its own `color`, else the palette colour at

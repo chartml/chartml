@@ -1435,10 +1435,10 @@ mod tests {
             mcp: Some("trakkt".into()),
             tool: Some("list_issues".into()),
             arguments: Some(json!({"team_key": "KYO", "limit": 10})),
-            result: Some(crate::result::ResultSpec {
+            result: Some(Box::new(crate::result::ResultSpec {
                 format: crate::result::ResultFormat::Records,
                 path: Some("results".into()),
-            }),
+            })),
             ..empty_inline()
         };
         let reordered = InlineData {
@@ -1462,10 +1462,10 @@ mod tests {
         );
 
         let other_result = InlineData {
-            result: Some(crate::result::ResultSpec {
+            result: Some(Box::new(crate::result::ResultSpec {
                 format: crate::result::ResultFormat::Records,
                 path: Some("items".into()),
-            }),
+            })),
             ..base.clone()
         };
         assert_ne!(
@@ -1500,10 +1500,10 @@ mod tests {
         let spec = InlineData {
             mcp: Some("trakkt".into()),
             tool: Some("list_issues".into()),
-            result: Some(crate::result::ResultSpec {
+            result: Some(Box::new(crate::result::ResultSpec {
                 format: crate::result::ResultFormat::Records,
                 path: None,
-            }),
+            })),
             ..empty_inline()
         };
         let providers: HashMap<String, Arc<dyn DataSourceProvider>> = [(
@@ -1526,10 +1526,10 @@ mod tests {
             provider: Some("custom".into()),
             mcp: Some("trakkt".into()),
             tool: Some("list_issues".into()),
-            result: Some(crate::result::ResultSpec {
+            result: Some(Box::new(crate::result::ResultSpec {
                 format: crate::result::ResultFormat::Records,
                 path: None,
-            }),
+            })),
             ..empty_inline()
         };
         // Only "mcp" is registered: reaching Ok proves the mcp identifier

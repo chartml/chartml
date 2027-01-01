@@ -2,10 +2,11 @@ use chartml_core::plugin::{ChartRenderer, ChartConfig};
 use chartml_core::data::DataTable;
 use chartml_core::element::*;
 use chartml_core::error::ChartError;
+use chartml_core::no_data;
 use chartml_core::scales::{ScaleLinear, ScaleSqrt};
-use chartml_core::spec::{VisualizeSpec, FieldRef, MarkEncoding};
+use chartml_core::spec::{AxisSpec, VisualizeSpec, FieldRef, MarkEncoding};
 use chartml_core::layout::margins::{MarginConfig, calculate_margins};
-use chartml_core::layout::labels::{TextMetrics, approximate_text_width_at, format_tick_value_si, measure_text};
+use chartml_core::layout::labels::{TextMetrics, approximate_text_width_at, format_axis_value, format_tick_value_si, measure_text, value_tick_stride};
 use chartml_core::layout::legend::{LegendBlock, LegendConfig, LegendMark};
 use chartml_core::theme::GridStyle;
 use chartml_core::layout::GridConfig;
@@ -20,6 +21,15 @@ fn should_draw_horizontal_grid(style: &GridStyle) -> bool {
 #[inline]
 fn should_draw_vertical_grid(style: &GridStyle) -> bool {
     matches!(style, GridStyle::Both | GridStyle::VerticalOnly)
+}
+
+/// A value-axis tick's label: the author's format for that axis, else the
+/// default K, M and B abbreviation.
+fn tick_label(value: f64, tick_step: f64, axis: Option<&AxisSpec>) -> String {
+    match axis.and_then(|a| a.format.as_deref()) {
+        Some(fmt) => format_axis_value(value, tick_step, fmt),
+        None => format_tick_value_si(value, tick_step),
+    }
 }
 
 pub struct ScatterRenderer;
@@ -53,25 +63,23 @@ impl ChartRenderer for ScatterRenderer {
             vec![]
         };
 
-        // Lay out the legend first so the margins keep room for it.
-        let legend = LegendBlock::for_series(
-            config,
-            &color_categories,
-            &config.colors,
-            LegendConfig::for_theme(&config.theme),
-        )?;
         let mut margin_config = MarginConfig {
             chart_height: height,
             tick_value_metrics: TextMetrics::from_theme_tick_value(&config.theme),
             axis_label_metrics: TextMetrics::from_theme_axis_label(&config.theme),
             ..Default::default()
         };
-        if let Some(ref legend) = legend {
-            legend.reserve().apply_to(&mut margin_config);
-        }
-        let margins = calculate_margins(&margin_config);
-        let inner_width = margins.inner_width(width);
-        let inner_height = margins.inner_height(height);
+        let legend = LegendBlock::fitted(
+            config,
+            &color_categories,
+            &config.colors,
+            LegendConfig::for_theme(&config.theme),
+            &mut margin_config,
+            0.0,
+        )?;
+        // The left margin is set below, once the y ticks are known. They
+        // depend on the plot's height, which the left margin does not change.
+        let inner_height = calculate_margins(&margin_config).inner_height(height);
 
         // Compute domains — fall back to (0.0, 1.0) when all values are null
         // so we still render a valid (empty) chart area instead of erroring.
@@ -102,11 +110,25 @@ impl ChartRenderer for ScatterRenderer {
             }
             _ => 5.0,
         };
-        let x_inset = max_radius.max(inner_width * 0.05);
         let y_inset = max_radius.max(inner_height * 0.05);
+        // The top margin does not depend on the y labels either.
+        let top = calculate_margins(&margin_config).top;
+        let y_scale = ScaleLinear::new(y_domain, (top + inner_height - y_inset, top + y_inset)).nice(5); // inverted for SVG
+        let y_ticks = y_scale.ticks(((inner_height / 50.0).floor() as usize).clamp(4, 10));
+        let y_tick_step = compute_tick_step(&y_ticks);
 
+        // With a y format the labels can be any length, so the left margin is
+        // sized from them, up to half the width.
+        let x_axis = config.visualize.axes.as_ref().and_then(|a| a.x.as_ref());
+        let y_axis = config.visualize.axes.as_ref().and_then(|a| a.left.as_ref());
+        if y_axis.is_some_and(|a| a.format.is_some()) {
+            margin_config.y_tick_labels = y_ticks.iter().map(|&v| tick_label(v, y_tick_step, y_axis)).collect();
+            margin_config.max_left_margin = margin_config.max_left_margin.min(width / 2.0);
+        }
+        let margins = calculate_margins(&margin_config);
+        let inner_width = margins.inner_width(width);
+        let x_inset = max_radius.max(inner_width * 0.05);
         let x_scale = ScaleLinear::new(x_domain, (margins.left + x_inset, margins.left + inner_width - x_inset)).nice(5);
-        let y_scale = ScaleLinear::new(y_domain, (margins.top + inner_height - y_inset, margins.top + y_inset)).nice(5); // inverted for SVG
 
         // Generate scatter points
         let mut point_elements = Vec::new();
@@ -169,11 +191,9 @@ impl ChartRenderer for ScatterRenderer {
 
         // Grid lines + axes
         let x_ticks = x_scale.ticks(((inner_width / 50.0).floor() as usize).clamp(4, 10));
-        let y_ticks = y_scale.ticks(((inner_height / 50.0).floor() as usize).clamp(4, 10));
         let mut axis_elements = Vec::new();
 
         // Compute tick steps for formatting
-        let y_tick_step = compute_tick_step(&y_ticks);
         let x_tick_step = compute_tick_step(&x_ticks);
 
         // Y-axis label skip factor: skip labels that would overlap vertically
@@ -209,7 +229,7 @@ impl ChartRenderer for ScatterRenderer {
             });
             // Label — only if not skipped
             if i % y_skip == 0 {
-                let label = format_tick_value_si(val, y_tick_step);
+                let label = tick_label(val, y_tick_step, y_axis);
                 let ts = TextStyle::for_role(&config.theme, TextRole::TickValue);
                 axis_elements.push(ChartElement::Text {
                     x: margins.left - 8.0, y,
@@ -234,7 +254,7 @@ impl ChartRenderer for ScatterRenderer {
         let scatter_tick_metrics = TextMetrics::from_theme_tick_value(&config.theme);
         let x_label_widths: Vec<f64> = x_ticks.iter()
             .map(|&v| {
-                let label = format_tick_value_si(v, x_tick_step);
+                let label = tick_label(v, x_tick_step, x_axis);
                 if scatter_tick_metrics.is_legacy_default() {
                     approximate_text_width_at(&label, 11.0)
                 } else {
@@ -250,6 +270,13 @@ impl ChartRenderer for ScatterRenderer {
         } else {
             1
         }.max(1);
+        // The estimate above spreads the ticks over the whole plot; bubbles
+        // inset them, so check where the kept labels really fall.
+        let kept: Vec<(f64, String)> = x_ticks.iter()
+            .step_by(x_skip)
+            .map(|&v| (x_scale.map(v), tick_label(v, x_tick_step, x_axis)))
+            .collect();
+        let x_skip = x_skip * value_tick_stride(&kept, &scatter_tick_metrics);
 
         // Vertical grid lines + x-axis ticks
         let x_axis_y = margins.top + inner_height;
@@ -271,7 +298,7 @@ impl ChartRenderer for ScatterRenderer {
             });
             // Label — only if not skipped
             if i % x_skip == 0 {
-                let label = format_tick_value_si(val, x_tick_step);
+                let label = tick_label(val, x_tick_step, x_axis);
                 let ts = TextStyle::for_role(&config.theme, TextRole::TickValue);
                 axis_elements.push(ChartElement::Text {
                     x, y: x_axis_y + 18.0,
@@ -328,6 +355,10 @@ impl ChartRenderer for ScatterRenderer {
             class: "chartml-chart chartml-scatter-chart".to_string(),
             children,
         })
+    }
+
+    fn nothing_to_show(&self, data: &DataTable, config: &ChartConfig) -> Option<ChartElement> {
+        no_data::unplottable(data, config, no_data::Plotted::First)
     }
 
     fn default_dimensions(&self, _spec: &VisualizeSpec) -> Option<Dimensions> {
@@ -490,6 +521,99 @@ mod tests {
             theme: chartml_core::theme::Theme::default(),
             table_page: None,
             title_heading: false,
+        }
+    }
+
+    #[test]
+    fn the_numbers_under_a_narrow_bubble_chart_never_touch() {
+        fn x_labels(el: &ChartElement, out: &mut Vec<(f64, String)>) {
+            match el {
+                ChartElement::Text { x, content, anchor: TextAnchor::Middle, class, .. } if class.contains("tick-value") => out.push((*x, content.clone())),
+                ChartElement::Svg { children, .. } | ChartElement::Group { children, .. } => children.iter().for_each(|c| x_labels(c, out)),
+                _ => {}
+            }
+        }
+        let rows: Vec<Row> = [(0.0, 10.0, 100.0), (400_000.0, 20.0, 400.0), (1_000_000.0, 30.0, 200.0)]
+            .iter()
+            .map(|&(x, y, size)| make_row(&[("x", serde_json::json!(x)), ("y", serde_json::json!(y)), ("size", serde_json::json!(size))]))
+            .collect();
+        let data = DataTable::from_rows(&rows).unwrap();
+        let labels_at = |width: f64| {
+            let mut config = make_bubble_config();
+            config.width = width;
+            config.height = 200.0;
+            let mut labels = Vec::new();
+            x_labels(&ScatterRenderer::new().render(&data, &config).unwrap(), &mut labels);
+            labels
+        };
+
+        let labels = labels_at(205.0);
+        assert!(labels.len() > 1, "{labels:?}");
+        let metrics = TextMetrics::from_theme_tick_value(&chartml_core::theme::Theme::default());
+        for pair in labels.windows(2) {
+            let room = pair[1].0 - pair[0].0;
+            let needed = (measure_text(&pair[0].1, &metrics) + measure_text(&pair[1].1, &metrics)) / 2.0;
+            assert!(room > needed, "{} and {} are {room} apart and need {needed}", pair[0].1, pair[1].1);
+        }
+        // Too narrow for a second number: the first one stays.
+        let narrowest: Vec<String> = labels_at(160.0).into_iter().map(|label| label.1).collect();
+        assert_eq!(narrowest, ["0K"]);
+    }
+
+    #[test]
+    fn each_axis_uses_the_authors_format() {
+        fn tick_values(el: &ChartElement, anchored: fn(&TextAnchor) -> bool, out: &mut Vec<String>) {
+            match el {
+                ChartElement::Text { content, anchor, class, .. } if class.contains("tick-value") && anchored(anchor) => out.push(content.clone()),
+                ChartElement::Svg { children, .. } | ChartElement::Group { children, .. } => children.iter().for_each(|c| tick_values(c, anchored, out)),
+                _ => {}
+            }
+        }
+        let mut config = make_scatter_config();
+        config.visualize.axes = serde_json::from_value(serde_json::json!({"x": {"format": ".1f"}, "left": {"format": "$,.2f"}})).unwrap();
+        let element = ScatterRenderer::new().render(&make_scatter_data(), &config).unwrap();
+        let (mut x, mut y) = (Vec::new(), Vec::new());
+        tick_values(&element, |a| matches!(a, TextAnchor::Middle), &mut x);
+        tick_values(&element, |a| matches!(a, TextAnchor::End), &mut y);
+        assert!(!x.is_empty() && x.iter().all(|label| label.ends_with(".0")), "x: {x:?}");
+        assert!(!y.is_empty() && y.iter().all(|label| label.starts_with('$') && label.ends_with(".00")), "y: {y:?}");
+    }
+
+    #[test]
+    fn formatted_y_labels_stay_inside_the_chart() {
+        fn y_labels(el: &ChartElement, out: &mut Vec<(f64, String)>) {
+            match el {
+                ChartElement::Text { x, content, anchor: TextAnchor::End, class, .. } if class.contains("tick-value") => out.push((*x, content.clone())),
+                ChartElement::Svg { children, .. } | ChartElement::Group { children, .. } => children.iter().for_each(|c| y_labels(c, out)),
+                _ => {}
+            }
+        }
+        fn level_axis(el: &ChartElement) -> f64 {
+            match el {
+                ChartElement::Line { x1, x2, y1, y2, class, .. } if class == "axis-line" && y1 == y2 => x2 - x1,
+                ChartElement::Svg { children, .. } | ChartElement::Group { children, .. } => children.iter().map(level_axis).fold(0.0, f64::max),
+                _ => 0.0,
+            }
+        }
+        let rows: Vec<Row> = [(1.0, 10_000.0), (2.0, 10_400.0), (3.0, 10_800.0)]
+            .iter()
+            .map(|&(x, y)| make_row(&[("price", serde_json::json!(x)), ("units", serde_json::json!(y)), ("category", serde_json::json!("A"))]))
+            .collect();
+        let data = DataTable::from_rows(&rows).unwrap();
+        let metrics = TextMetrics::from_theme_tick_value(&chartml_core::theme::Theme::default());
+        for width in [800.0, 160.0] {
+            let mut config = make_scatter_config();
+            config.width = width;
+            config.visualize.axes = serde_json::from_value(serde_json::json!({"left": {"format": "$,.2f"}})).unwrap();
+            let element = ScatterRenderer::new().render(&data, &config).unwrap();
+            let mut labels = Vec::new();
+            y_labels(&element, &mut labels);
+            assert!(!labels.is_empty());
+            for (x, label) in &labels {
+                assert!(x - measure_text(label, &metrics) >= 0.0, "{width}: {label} starts left of the chart");
+            }
+            let plot = level_axis(&element);
+            assert!(plot >= width / 2.0 - 30.0, "{width}: the plot is {plot} wide");
         }
     }
 

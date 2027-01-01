@@ -4,7 +4,10 @@ use chartml_core::data::DataTable;
 use chartml_core::element::*;
 use chartml_core::error::ChartError;
 use chartml_core::format::NumberFormatter;
+use chartml_core::layout::labels::{measure_text, TextMetrics};
+use chartml_core::no_data;
 use chartml_core::spec::VisualizeSpec;
+use chartml_core::theme::Theme;
 
 /// Cards shorter than this render the compact layout (CHA-14).
 ///
@@ -18,6 +21,121 @@ use chartml_core::spec::VisualizeSpec;
 /// rendered: cards with and without a comparison, side by side, must pick the
 /// same layout or their value bands would no longer line up (CHA-11).
 const COMPACT_BELOW_HEIGHT_PX: f64 = 150.0;
+
+/// The smallest a value too long for its card is shrunk to.
+const SMALLEST_VALUE_PX: u32 = 14;
+
+/// The width of `c` in bold, in hundredths of the font size: the wider of
+/// DM Sans and the system UI font, rounded up. A character not listed counts
+/// as a whole em, which is as wide as a CJK one.
+fn char_width(c: char) -> u32 {
+    match c {
+        ' ' => 20,
+        '.' | ',' | ':' | '|' | 'i' | 'l' => 25,
+        ';' | 'j' => 26,
+        'I' => 27,
+        '\'' => 28,
+        '!' => 32,
+        'f' => 36,
+        'r' | 't' => 37,
+        '(' | ')' | '[' | ']' => 39,
+        '/' => 43,
+        '"' => 46,
+        '1' | '*' => 48,
+        'z' => 51,
+        's' => 52,
+        '?' | 'v' => 54,
+        'a' | 'k' | 'x' | 'F' | 'L' => 55,
+        'c' | 'e' | 'J' => 56,
+        '7' | '-' | 'n' | 'o' | 'u' | 'y' | 'E' => 58,
+        'h' => 59,
+        'g' => 60,
+        '2' | 'b' | 'd' | 'p' | 'q' | 'T' => 61,
+        'P' => 62,
+        '3' | '5' => 63,
+        'B' | 'S' | 'Z' => 64,
+        '4' | '8' | '$' | '£' | '₹' | '¢' | '+' | '−' | '=' | '<' | '>' | '~' | 'R' => 65,
+        '6' | '9' | '^' | 'K' => 66,
+        'Y' => 67,
+        '¥' | 'V' => 68,
+        'X' => 69,
+        '0' | '–' | 'A' => 70,
+        'D' | 'U' => 71,
+        '&' | 'N' => 72,
+        'C' | 'H' => 73,
+        '_' => 74,
+        'G' => 76,
+        '€' | 'O' | 'Q' => 78,
+        'w' => 80,
+        '#' | 'M' => 87,
+        '%' | 'm' => 90,
+        '—' => 93,
+        '@' => 103,
+        '‰' => 127,
+        _ => 100,
+    }
+}
+
+/// The width in em of the longest part of `text` that cannot break.
+fn longest_word_em(text: &str) -> f64 {
+    let hundredths = text
+        .split(' ')
+        .map(|word| word.chars().map(char_width).sum::<u32>())
+        .max()
+        .unwrap_or(0);
+    // 5% more: the system font spaces small text wider than large.
+    f64::from(hundredths) * 1.05 / 100.0
+}
+
+/// The width of `c` in hundredths of the font size in DejaVu Sans Bold or
+/// Verdana Bold, the wide fonts a host may set, rounded up.
+fn wide_char_width(c: char) -> u32 {
+    match c {
+        '0'..='9' | '$' | '£' | '¥' | '€' | '₹' | '¢' => 72,
+        ' ' | '.' | ',' | ':' => 38,
+        '-' => 46,
+        '+' | '=' | '<' | '>' | '~' | '−' => 84,
+        '%' => 128,
+        _ => {
+            let width = char_width(c);
+            // A character counted as a whole em is already as wide as it gets.
+            if width >= 100 { width } else { width * 5 / 4 }
+        }
+    }
+}
+
+/// The width in em of the longest part of `text` that cannot break, in a wide
+/// font.
+fn longest_wide_word_em(text: &str) -> f64 {
+    let hundredths = text
+        .split(' ')
+        .map(|word| word.chars().map(wide_char_width).sum::<u32>())
+        .max()
+        .unwrap_or(0);
+    f64::from(hundredths) / 100.0
+}
+
+/// The CSS size of the value: the layout's (or the host's
+/// `--chartml-metric-value-size`) while the value fits the card and its
+/// padding, and otherwise the size at which it fits between the padding.
+/// The card is the size container `cqi` reads.
+///
+/// The value takes the host's font, which is not known here. In a wide one it
+/// may reach to the edges of the card, so the size is also held to what keeps
+/// it inside them there; that leaves a value that has room to spare alone.
+fn value_font_size(layout: &Layout, text: &str) -> String {
+    let size = format!("var(--chartml-metric-value-size, {}px)", layout.value_font_px);
+    let padding = layout.padding();
+    let em = longest_word_em(text);
+    let wide = longest_wide_word_em(text);
+    let card = format!("100cqi + {padding} + {padding}");
+    // `clamp(a, huge, b)` is `b`, and `clamp(a, negative, b)` is `a`: the
+    // middle term picks between the two on whether the value fits.
+    format!(
+        "max({SMALLEST_VALUE_PX}px, clamp(min({size}, calc(100cqi / {em:.3}), calc(({card}) / {wide:.3})), \
+         min(calc((100cqi + {padding} - {size} * {em:.3}) * 1000), calc(({card} - {size} * {wide:.3}) * 1000)), {size}))"
+    )
+}
 
 /// The measurements one card layout is built from.
 ///
@@ -41,9 +159,16 @@ struct Layout {
     value_line_px: Option<u32>,
     trend_font_px: u32,
     trend_row_px: u32,
+    /// The class of the label on a card with no value, which is drawn as SVG.
+    empty_label_class: &'static str,
 }
 
 impl Layout {
+    /// The card's padding, which `--chartml-metric-card-padding` overrides.
+    fn padding(&self) -> String {
+        format!("var(--chartml-metric-card-padding, {}px)", self.padding_px)
+    }
+
     /// The layout of cards at least `COMPACT_BELOW_HEIGHT_PX` tall.
     ///
     /// 20px is the label's line box at its 14px font size, so the trend reads
@@ -58,6 +183,7 @@ impl Layout {
         value_line_px: None,
         trend_font_px: 14,
         trend_row_px: 20,
+        empty_label_class: "chartml-metric-label-standard",
     };
 
     /// The layout of short cards: smaller padding and type, fixed px line boxes
@@ -73,6 +199,7 @@ impl Layout {
         value_line_px: Some(32),
         trend_font_px: 12,
         trend_row_px: 16,
+        empty_label_class: "chartml-metric-label-compact",
     };
 
     fn for_height(height: f64) -> &'static Layout {
@@ -100,11 +227,8 @@ impl ChartRenderer for MetricRenderer {
     }
 
     fn render(&self, data: &DataTable, config: &ChartConfig) -> Result<ChartElement, ChartError> {
-        let viz = &config.visualize;
-        let layout = Layout::for_height(config.height);
-
         // Get the value field name
-        let value_field = viz.value.as_ref()
+        let value_field = config.visualize.value.as_ref()
             .ok_or_else(|| ChartError::MissingField("visualize.value".into()))?;
 
         // Check for empty data
@@ -112,185 +236,382 @@ impl ChartRenderer for MetricRenderer {
             return Err(ChartError::DataError("No data for metric chart".into()));
         }
 
-        // Extract the value from the first row. A null/missing value is not an
-        // error — the card renders "—" (U+2014) instead of a number, and trend
-        // calculation is skipped because there is no numeric base to compare.
-        let raw_value = data.get_f64(0, value_field);
-
-        // Format the value
-        let formatted_value = match raw_value {
-            None => "\u{2014}".to_string(),
-            Some(n) => {
-                if let Some(fmt_str) = &viz.format {
-                    NumberFormatter::new(fmt_str).format(n)
-                } else {
-                    format!("{}", n)
-                }
-            }
-        };
-
-        // The in-card label: `visualize.label`; else, with a title, the title
-        // only when the host shows the card without a heading of its own (so
-        // the title appears exactly once, never twice); else, with no title
-        // at all, the value field's name so that a card always has a label.
-        // A host heading is drawn only for a non-blank title, so a blank
-        // title counts as none. A card whose heading carries the title keeps
-        // its label row, empty, so that its value lines up with the value of
-        // a labelled card beside it (CHA-11).
-        let title = config.title.as_deref().map(str::trim).filter(|t| !t.is_empty());
-        let (label, label_is_title) = match (&viz.label, title) {
-            (Some(label), _) => (label.clone(), false),
-            (None, Some(_)) if config.title_heading => (String::new(), false),
-            (None, Some(title)) => (title.to_string(), true),
-            (None, None) => (value_field.clone(), false),
-        };
-
-        // Build the metric card using Div/Span elements
-        let mut card_children: Vec<ChartElement> = Vec::new();
-
-        // Label
-        let mut label_style = HashMap::from([
-                ("font-size".to_string(), format!("{}px", layout.label_font_px)),
-                ("color".to_string(), format!("var(--chartml-text-secondary, {})", config.theme.text_secondary)),
-                ("grid-row".to_string(), "label".to_string()),
-                ("grid-column".to_string(), "1".to_string()),
-                // `justify-items: center` makes every child fit-content sized, and
-                // fit-content has a min-content floor — a label with no break
-                // opportunity (the auto-derived field name below is snake_case)
-                // would otherwise grow its own box past the column and bleed
-                // outside the card, since `overflow: hidden` clips the span's
-                // contents, not the span's overflow of its grid area.
-                ("max-width".to_string(), "100%".to_string()),
-                ("display".to_string(), "-webkit-box".to_string()),
-                ("-webkit-box-orient".to_string(), "vertical".to_string()),
-                ("-webkit-line-clamp".to_string(), layout.label_clamp_lines.to_string()),
-                ("overflow".to_string(), "hidden".to_string()),
-                ("text-align".to_string(), "center".to_string()),
-            ]);
-        if let Some(line_px) = layout.label_line_px {
-            label_style.insert("line-height".to_string(), format!("{line_px}px"));
-        }
-        // A label that shows the title takes the title font's family, weight
-        // and colour where the theme or the chart's style sets them. Its size
-        // stays the card's own, which is fitted to the card.
-        if label_is_title {
-            let default_theme = chartml_core::theme::Theme::default();
-            if config.theme.title_font_family != default_theme.title_font_family {
-                label_style.insert("font-family".to_string(), config.theme.title_font_family.clone());
-            }
-            if config.theme.title_font_weight != default_theme.title_font_weight {
-                label_style.insert("font-weight".to_string(), config.theme.title_font_weight.to_string());
-            }
-            if let Some(color) = &config.theme.title_color {
-                label_style.insert("color".to_string(), color.clone());
-            }
-        }
-        card_children.push(ChartElement::Span {
-            class: "chartml-metric-label".to_string(),
-            style: label_style,
-            content: label,
-        });
-
-        // Value
-        let mut value_style = HashMap::from([
-                ("font-size".to_string(), format!("{}px", layout.value_font_px)),
-                ("font-weight".to_string(), "bold".to_string()),
-                ("color".to_string(), format!("var(--chartml-text, {})", config.theme.text)),
-                ("grid-row".to_string(), "value".to_string()),
-                ("grid-column".to_string(), "1".to_string()),
-                // Same fit-content exposure as the label — and the value has no
-                // `overflow: hidden` to fall back on.
-                ("max-width".to_string(), "100%".to_string()),
-                ("align-self".to_string(), "center".to_string()),
-                ("text-align".to_string(), "center".to_string()),
-            ]);
-        if let Some(line_px) = layout.value_line_px {
-            value_style.insert("line-height".to_string(), format!("{line_px}px"));
-        }
-        card_children.push(ChartElement::Span {
-            class: "chartml-metric-value".to_string(),
-            style: value_style,
-            content: formatted_value,
-        });
-
-        // Comparison/trend (if compareWith is specified). Trend is only meaningful
-        // when the primary value is numeric — skip entirely when null.
-        if let (Some(raw_value), Some(compare_field)) = (raw_value, &viz.compare_with) {
-            if let Some(compare_value) = data.get_f64(0, compare_field) {
-                let change = raw_value - compare_value;
-                let pct_change = if compare_value != 0.0 {
-                    (change / compare_value) * 100.0
-                } else {
-                    0.0
-                };
-
-                let invert = viz.invert_trend.unwrap_or(false);
-                let is_positive = if invert { change < 0.0 } else { change > 0.0 };
-                let trend_color = if change == 0.0 {
-                    format!("var(--chartml-text-secondary, {})", config.theme.text_secondary)
-                } else if is_positive {
-                    "#34a853".to_string() // green
-                } else {
-                    "#dc3545".to_string() // red
-                };
-
-                let arrow = if change > 0.0 { "↑" } else if change < 0.0 { "↓" } else { "→" };
-                let trend_text = format!("{} {:.1}%", arrow, pct_change.abs());
-
-                card_children.push(ChartElement::Span {
-                    class: "chartml-metric-trend".to_string(),
-                    style: HashMap::from([
-                        ("font-size".to_string(), format!("{}px", layout.trend_font_px)),
-                        ("color".to_string(), trend_color),
-                        ("grid-row".to_string(), "trend".to_string()),
-                        ("grid-column".to_string(), "1".to_string()),
-                        ("max-width".to_string(), "100%".to_string()),
-                        // Pin the line box to a fixed px height so the trend row
-                        // reserved on the card (`Layout::trend_row_px`) is
-                        // exactly the height this span occupies. Without it the
-                        // line box is font-dependent and the reservation would
-                        // only approximately match the rendered trend.
-                        ("line-height".to_string(), format!("{}px", layout.trend_row_px)),
-                        ("align-self".to_string(), "end".to_string()),
-                        ("text-align".to_string(), "center".to_string()),
-                    ]),
-                    content: trend_text,
-                });
-            }
+        if !data.has_value(0, value_field) {
+            return Ok(empty_card(config, value_field));
         }
 
-        // The card is a single-column grid. The explicit column plus
-        // `justify-items: center` is what actually centres the children in the
-        // card — without it the children auto-place into implicit columns that
-        // are packed at the start of the card, which reads as left-aligned no
-        // matter how much `text-align: center` the spans carry.
-        //
-        // The trend gets its own row rather than sharing the value cell, so the
-        // two can never vertically overlap on a short card. That row is
-        // *reserved* — `minmax(trend_row_px, max-content)`, mirroring the
-        // label row's `minmax(2.5em, max-content)` idiom — rather than `auto`.
-        // An `auto` row collapses to zero when no trend is rendered, and the
-        // `1fr` value track absorbs the difference, which would move the big
-        // number's centre depending on whether a sibling card happens to have a
-        // comparison. Reserving it keeps every card's value band in the same
-        // place, which is the KYO-131 promise.
-        Ok(ChartElement::Div {
-            class: "chartml-metric-card".to_string(),
-            style: HashMap::from([
-                ("display".to_string(), "grid".to_string()),
-                ("grid-template-rows".to_string(), layout.row_template()),
-                ("grid-template-columns".to_string(), "minmax(0, 1fr)".to_string()),
-                ("justify-items".to_string(), "center".to_string()),
-                ("padding".to_string(), format!("{}px", layout.padding_px)),
-                ("height".to_string(), "100%".to_string()),
-                ("box-sizing".to_string(), "border-box".to_string()),
-            ]),
-            children: card_children,
-        })
+        Ok(card(data, config, value_field))
+    }
+
+    /// A card with no value in its first row keeps its label and says so where
+    /// the number would be.
+    fn nothing_to_show(&self, data: &DataTable, config: &ChartConfig) -> Option<ChartElement> {
+        let value_field = config.visualize.value.as_ref()?;
+        (!data.has_value(0, value_field)).then(|| empty_card(config, value_field))
     }
 
     fn default_dimensions(&self, _spec: &VisualizeSpec) -> Option<Dimensions> {
         Some(Dimensions::new(150.0)) // Metric cards are shorter
+    }
+}
+
+/// The in-card label: `visualize.label`; else, with a title, the title
+/// only when the host shows the card without a heading of its own (so
+/// the title appears exactly once, never twice); else, with no title
+/// at all, the value field's name so that a card always has a label.
+/// A host heading is drawn only for a non-blank title, so a blank
+/// title counts as none. A card whose heading carries the title keeps
+/// its label row, empty, so that its value lines up with the value of
+/// a labelled card beside it (CHA-11).
+fn card_label(config: &ChartConfig, value_field: &str) -> (String, bool) {
+    let title = config.title.as_deref().map(str::trim).filter(|t| !t.is_empty());
+    match (&config.visualize.label, title) {
+        (Some(label), _) => (label.clone(), false),
+        (None, Some(_)) if config.title_heading => (String::new(), false),
+        (None, Some(title)) => (title.to_string(), true),
+        (None, None) => (value_field.to_string(), false),
+    }
+}
+
+/// The title font's family, weight and colour, each where the theme or the
+/// chart's style sets it, for a label that shows the title.
+struct TitleStyle {
+    family: Option<String>,
+    weight: Option<String>,
+    color: Option<String>,
+}
+
+fn title_style(theme: &Theme) -> TitleStyle {
+    let default = Theme::default();
+    TitleStyle {
+        family: (theme.title_font_family != default.title_font_family)
+            .then(|| theme.title_font_family.clone()),
+        weight: (theme.title_font_weight != default.title_font_weight)
+            .then(|| theme.title_font_weight.to_string()),
+        color: theme.title_color.clone(),
+    }
+}
+
+/// The card of a metric with no value: its label, and "No data" where the
+/// number would be. A missing value is not an error, and there is nothing to
+/// compare, so it has no trend. It is drawn as SVG, which a picture renderer
+/// paints and HTML it does not.
+fn empty_card(config: &ChartConfig, value_field: &str) -> ChartElement {
+    let mut card = no_data::element(config);
+    // Lets the stylesheet shrink it in a row as the card with a value shrinks.
+    if let ChartElement::Svg { class, .. } = &mut card {
+        class.push_str(" chartml-metric-empty");
+    }
+    let (label, label_is_title) = card_label(config, value_field);
+    if label.is_empty() {
+        return card;
+    }
+    let layout = Layout::for_height(config.height);
+    let theme = &config.theme;
+    let mut font_family = theme.label_font_family.clone();
+    let mut font_weight = None;
+    let mut fill = theme.text_secondary.clone();
+    // The class of the layout lets the stylesheet move the label by the
+    // host's `--chartml-metric-card-padding`, which an SVG position cannot read.
+    let mut class = format!("chartml-metric-label {}", layout.empty_label_class);
+    // As on the card with a value, a label that shows the title takes the
+    // title's family, weight and colour where they are set.
+    if label_is_title {
+        let style = title_style(theme);
+        if let Some(family) = style.family {
+            font_family = family;
+        }
+        font_weight = style.weight;
+        if let Some(color) = style.color {
+            fill = color;
+            class = format!("{class} explicit-paint");
+        }
+    }
+    let padding = f64::from(layout.padding_px);
+    let metrics = TextMetrics {
+        font_size_px: f64::from(layout.label_font_px),
+        ..TextMetrics::default()
+    };
+    if let ChartElement::Svg { children, .. } = &mut card {
+        let width = config.width - 2.0 * padding;
+        let lines = label_lines(&label, width, &metrics, layout.label_clamp_lines as usize);
+        let line_px = layout.label_line_px.map_or(metrics.font_size_px * 1.3, f64::from);
+        let lines = lines.into_iter().enumerate().map(|(i, content)| ChartElement::Text {
+            x: config.width / 2.0,
+            y: padding + metrics.font_size_px + i as f64 * line_px,
+            content,
+            anchor: TextAnchor::Middle,
+            dominant_baseline: None,
+            transform: None,
+            font_family: Some(font_family.clone()),
+            font_size: Some(format!("{}px", layout.label_font_px)),
+            font_weight: font_weight.clone(),
+            letter_spacing: None,
+            text_transform: None,
+            fill: Some(fill.clone()),
+            class: class.clone(),
+            data: None,
+        });
+        children.splice(0..0, lines);
+    }
+    card
+}
+
+/// Whether a line may break before and after `c` without a space, as it may
+/// between Chinese, Japanese and Korean characters.
+fn breaks_around(c: char) -> bool {
+    matches!(c,
+        '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}'
+        | '\u{ac00}'..='\u{d7af}' | '\u{f900}'..='\u{faff}')
+}
+
+/// Punctuation that a line does not start with.
+const NEVER_STARTS_A_LINE: &str = "、。，．！？：；）」』】";
+
+/// The parts of `label` that a line does not break inside, each with whether a
+/// space comes before it. A line also ends after a hyphen.
+fn label_parts(label: &str) -> Vec<(bool, String)> {
+    let mut parts: Vec<(bool, String)> = Vec::new();
+    for word in label.split_whitespace() {
+        let mut space = true;
+        let mut part = String::new();
+        for c in word.chars() {
+            if breaks_around(c) && !part.is_empty() {
+                parts.push((std::mem::take(&mut space), std::mem::take(&mut part)));
+            }
+            if part.is_empty() && !space && NEVER_STARTS_A_LINE.contains(c) {
+                if let Some((_, last)) = parts.last_mut() {
+                    last.push(c);
+                    continue;
+                }
+            }
+            part.push(c);
+            if c == '-' || breaks_around(c) {
+                parts.push((std::mem::take(&mut space), std::mem::take(&mut part)));
+            }
+        }
+        if !part.is_empty() {
+            parts.push((space, part));
+        }
+    }
+    parts
+}
+
+/// The width of a line of a label. `measure_text` knows Latin widths only, so
+/// a Chinese, Japanese or Korean character is counted as the em it takes.
+fn label_width(text: &str, metrics: &TextMetrics) -> f64 {
+    let (wide, rest): (String, String) =
+        text.chars().partition(|&c| breaks_around(c) || NEVER_STARTS_A_LINE.contains(c));
+    measure_text(&rest, metrics) + wide.chars().count() as f64 * metrics.font_size_px
+}
+
+/// `line`, ending in an ellipsis where it is wider than `width`.
+fn fit_line(mut line: String, width: f64, metrics: &TextMetrics) -> String {
+    if label_width(&line, metrics) <= width {
+        return line;
+    }
+    while line.pop().is_some() && label_width(&format!("{line}\u{2026}"), metrics) > width {}
+    line.push('\u{2026}');
+    line
+}
+
+/// `label` on up to `max_lines` lines of `width`, broken where the label of a
+/// card with a value breaks; what does not fit ends in an ellipsis.
+fn label_lines(label: &str, width: f64, metrics: &TextMetrics, max_lines: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for (space, part) in label_parts(label) {
+        let full = lines.len() >= max_lines;
+        let gap = if space { " " } else { "" };
+        match lines.last_mut() {
+            Some(line) if full || label_width(&format!("{line}{gap}{part}"), metrics) <= width => {
+                line.push_str(gap);
+                line.push_str(&part);
+            }
+            _ => lines.push(part),
+        }
+    }
+    lines.into_iter().map(|line| fit_line(line, width, metrics)).collect()
+}
+
+/// The metric card for the first row of `data`.
+fn card(data: &DataTable, config: &ChartConfig, value_field: &str) -> ChartElement {
+    let viz = &config.visualize;
+    let layout = Layout::for_height(config.height);
+
+    let raw_value = data.get_f64(0, value_field);
+
+    // Format the value
+    let formatted_value = match raw_value {
+        // A value that is not a number.
+        None => "\u{2014}".to_string(),
+        Some(n) => {
+            if let Some(fmt_str) = &viz.format {
+                NumberFormatter::new(fmt_str).format(n)
+            } else {
+                format!("{}", n)
+            }
+        }
+    };
+
+    let (label, label_is_title) = card_label(config, value_field);
+
+    // Build the metric card using Div/Span elements
+    let mut card_children: Vec<ChartElement> = Vec::new();
+
+    // Label
+    let mut label_style = HashMap::from([
+            ("font-size".to_string(), format!("{}px", layout.label_font_px)),
+            ("color".to_string(), format!("var(--chartml-text-secondary, {})", config.theme.text_secondary)),
+            ("grid-row".to_string(), "label".to_string()),
+            ("grid-column".to_string(), "1".to_string()),
+            // `justify-items: center` makes every child fit-content sized, and
+            // fit-content has a min-content floor — a label with no break
+            // opportunity (the auto-derived field name below is snake_case)
+            // would otherwise grow its own box past the column and bleed
+            // outside the card, since `overflow: hidden` clips the span's
+            // contents, not the span's overflow of its grid area.
+            ("max-width".to_string(), "100%".to_string()),
+            ("display".to_string(), "-webkit-box".to_string()),
+            ("-webkit-box-orient".to_string(), "vertical".to_string()),
+            ("-webkit-line-clamp".to_string(), layout.label_clamp_lines.to_string()),
+            ("overflow".to_string(), "hidden".to_string()),
+            ("text-align".to_string(), "center".to_string()),
+        ]);
+    if let Some(line_px) = layout.label_line_px {
+        label_style.insert("line-height".to_string(), format!("{line_px}px"));
+    }
+    // A label that shows the title takes the title font's family, weight
+    // and colour where the theme or the chart's style sets them. Its size
+    // stays the card's own, which is fitted to the card.
+    if label_is_title {
+        let style = title_style(&config.theme);
+        let overrides = [("font-family", style.family), ("font-weight", style.weight), ("color", style.color)];
+        for (property, value) in overrides {
+            if let Some(value) = value {
+                label_style.insert(property.to_string(), value);
+            }
+        }
+    }
+    card_children.push(ChartElement::Span {
+        class: "chartml-metric-label".to_string(),
+        style: label_style,
+        content: label,
+    });
+
+    // Value
+    let mut value_style = HashMap::from([
+            ("font-size".to_string(), value_font_size(layout, &formatted_value)),
+            ("font-weight".to_string(), "bold".to_string()),
+            ("color".to_string(), format!("var(--chartml-text, {})", config.theme.text)),
+            ("grid-row".to_string(), "value".to_string()),
+            ("grid-column".to_string(), "1".to_string()),
+            // As wide as the number, out into the padding, which is as far
+            // as the size above lets it reach in a wide font.
+            ("width".to_string(), "max-content".to_string()),
+            ("max-width".to_string(), format!("calc(100% + {0} + {0})", layout.padding())),
+            ("justify-self".to_string(), "center".to_string()),
+            ("align-self".to_string(), "center".to_string()),
+            ("text-align".to_string(), "center".to_string()),
+            // A card too narrow for the value even at its smallest breaks
+            // it rather than cutting it. A card in a grid is narrower than
+            // `config.width`, so this cannot be decided here.
+            ("overflow-wrap".to_string(), "anywhere".to_string()),
+        ]);
+    if let Some(line_px) = layout.value_line_px {
+        value_style.insert("line-height".to_string(), format!("{line_px}px"));
+    }
+    card_children.push(ChartElement::Span {
+        class: "chartml-metric-value".to_string(),
+        style: value_style,
+        content: formatted_value,
+    });
+
+    // Comparison/trend (if compareWith is specified). Trend is only meaningful
+    // when the primary value is numeric — skip entirely when null.
+    if let (Some(raw_value), Some(compare_field)) = (raw_value, &viz.compare_with) {
+        if let Some(compare_value) = data.get_f64(0, compare_field) {
+            let change = raw_value - compare_value;
+            let pct_change = if compare_value != 0.0 {
+                (change / compare_value) * 100.0
+            } else {
+                0.0
+            };
+
+            let invert = viz.invert_trend.unwrap_or(false);
+            let is_positive = if invert { change < 0.0 } else { change > 0.0 };
+            let trend_color = if change == 0.0 {
+                format!("var(--chartml-text-secondary, {})", config.theme.text_secondary)
+            } else if is_positive {
+                "#34a853".to_string() // green
+            } else {
+                "#dc3545".to_string() // red
+            };
+
+            let arrow = if change > 0.0 { "↑" } else if change < 0.0 { "↓" } else { "→" };
+            let trend_text = format!("{} {:.1}%", arrow, pct_change.abs());
+
+            card_children.push(ChartElement::Span {
+                class: "chartml-metric-trend".to_string(),
+                style: HashMap::from([
+                    ("font-size".to_string(), format!("{}px", layout.trend_font_px)),
+                    ("color".to_string(), trend_color),
+                    ("grid-row".to_string(), "trend".to_string()),
+                    ("grid-column".to_string(), "1".to_string()),
+                    ("max-width".to_string(), "100%".to_string()),
+                    // Pin the line box to a fixed px height so the trend row
+                    // reserved on the card (`Layout::trend_row_px`) is
+                    // exactly the height this span occupies. Without it the
+                    // line box is font-dependent and the reservation would
+                    // only approximately match the rendered trend.
+                    ("line-height".to_string(), format!("{}px", layout.trend_row_px)),
+                    ("align-self".to_string(), "end".to_string()),
+                    ("text-align".to_string(), "center".to_string()),
+                ]),
+                content: trend_text,
+            });
+        }
+    }
+
+    // The card is a single-column grid. The explicit column plus
+    // `justify-items: center` is what actually centres the children in the
+    // card — without it the children auto-place into implicit columns that
+    // are packed at the start of the card, which reads as left-aligned no
+    // matter how much `text-align: center` the spans carry.
+    //
+    // The trend gets its own row rather than sharing the value cell, so the
+    // two can never vertically overlap on a short card. That row is
+    // *reserved* — `minmax(trend_row_px, max-content)`, mirroring the
+    // label row's `minmax(2.5em, max-content)` idiom — rather than `auto`.
+    // An `auto` row collapses to zero when no trend is rendered, and the
+    // `1fr` value track absorbs the difference, which would move the big
+    // number's centre depending on whether a sibling card happens to have a
+    // comparison. Reserving it keeps every card's value band in the same
+    // place, which is the KYO-131 promise.
+    ChartElement::Div {
+        class: "chartml-metric-card".to_string(),
+        style: HashMap::from([
+            ("display".to_string(), "grid".to_string()),
+            ("grid-template-rows".to_string(), layout.row_template()),
+            ("grid-template-columns".to_string(), "minmax(0, 1fr)".to_string()),
+            ("justify-items".to_string(), "center".to_string()),
+            ("padding".to_string(), layout.padding()),
+            // What the value's size is measured against.
+            ("container-type".to_string(), "inline-size".to_string()),
+            // A size container has no width of its own, so in a parent sized
+            // by its content (a flex row, an inline block) it would collapse
+            // to its padding. It fills its parent, as the SVG of a card with
+            // no value does, and asks for the chart's width where the parent
+            // asks it.
+            ("width".to_string(), "100%".to_string()),
+            ("min-width".to_string(), "0".to_string()),
+            (
+                "contain-intrinsic-inline-size".to_string(),
+                format!("calc({}px - {1} - {1})", config.width, layout.padding()),
+            ),
+            ("height".to_string(), "100%".to_string()),
+            ("box-sizing".to_string(), "border-box".to_string()),
+        ]),
+        children: card_children,
     }
 }
 
@@ -569,8 +890,8 @@ mod tests {
     }
 
     #[test]
-    fn metric_null_value_renders_em_dash() {
-        // A null value (JSON null) must render "—" (U+2014) instead of an error.
+    fn metric_null_value_renders_no_data() {
+        // A null value (JSON null) says "No data" instead of an error.
         let rows: Vec<Row> = vec![
             [("current".to_string(), serde_json::Value::Null)].into_iter().collect(),
         ];
@@ -595,20 +916,23 @@ mod tests {
 
         let renderer = MetricRenderer::new();
         let element = renderer.render(&data, &config)
-            .expect("null value must not error — should render em dash");
+            .expect("null value must not error — should say No data");
 
-        // The value span (children[1]) must contain the em dash.
-        let children = match &element {
-            ChartElement::Div { children, .. } => children,
-            other => panic!("root must be Div, got {other:?}"),
+        assert_eq!(svg_texts(&element), ["Revenue", "No data"]);
+    }
+
+    /// The words of an SVG card, in order.
+    fn svg_texts(element: &ChartElement) -> Vec<&str> {
+        let ChartElement::Svg { children, .. } = element else {
+            panic!("root must be Svg, got {element:?}");
         };
-        let value_span = children.get(1).expect("missing value span");
-        match value_span {
-            ChartElement::Span { content, .. } => {
-                assert_eq!(content, "\u{2014}", "null value span must show em dash, got {content:?}");
-            }
-            other => panic!("value child must be Span, got {other:?}"),
-        }
+        children
+            .iter()
+            .filter_map(|child| match child {
+                ChartElement::Text { content, .. } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect()
     }
 
     #[test]
@@ -647,8 +971,46 @@ mod tests {
             .expect("null value must not error");
 
         // Only label + value spans — no trend span.
-        let span_count = count_elements(&element, &|e| matches!(e, ChartElement::Span { .. }));
-        assert_eq!(span_count, 2, "null primary value must produce only label + value spans, got {span_count}");
+        assert_eq!(svg_texts(&element), ["Revenue", "No data"], "no trend");
+    }
+
+    #[test]
+    fn the_label_of_a_card_with_no_value_wraps_as_the_label_of_a_card_with_one() {
+        let label = "Average Monthly Revenue Per Paying Account In Europe";
+        let lines_at = |height: f64| {
+            let viz = serde_yaml::from_str(&format!("type: metric\nvalue: current\nlabel: {label}\n"))
+                .expect("metric VisualizeSpec YAML should parse");
+            let config = ChartConfig { visualize: viz, width: 200.0, height, ..make_metric_config() };
+            let data = DataTable::from_rows(&[Row::from([("current".to_string(), json!(null))])])
+                .expect("one row");
+            let element = MetricRenderer::new().render(&data, &config).expect("metric must render");
+            let mut lines: Vec<String> = svg_texts(&element).into_iter().map(str::to_string).collect();
+            assert_eq!(lines.pop().as_deref(), Some("No data"));
+            lines
+        };
+
+        let standard = lines_at(150.0);
+        assert_eq!(standard.len(), 2, "{standard:?}");
+        assert!(label.starts_with(&standard[0]) && standard[1].ends_with('\u{2026}'), "{standard:?}");
+        let compact = lines_at(100.0);
+        assert_eq!(compact.len(), 1, "{compact:?}");
+        assert!(compact[0].ends_with('\u{2026}'), "{compact:?}");
+    }
+
+    #[test]
+    fn a_label_also_breaks_after_a_hyphen_and_between_cjk_characters() {
+        let metrics = TextMetrics { font_size_px: 14.0, ..TextMetrics::default() };
+        for label in ["Year-over-year-revenue-growth", "月間経常収益の合計と前年比の推移"] {
+            let width = label_width(label, &metrics) * 0.7;
+            let lines = label_lines(label, width, &metrics, 2);
+            assert_eq!(lines.len(), 2, "{lines:?}");
+            assert_eq!(lines.concat(), label, "nothing is cut or added");
+        }
+        // Each of these characters is as wide as the font is tall, and a full
+        // stop stays with the character before it.
+        assert_eq!(label_lines("月間経常収益。合計", 98.0, &metrics, 3), ["月間経常収益。", "合計"]);
+        assert_eq!(label_lines("月間経常収益。合計", 98.0 - 1.0, &metrics, 3), ["月間経常収", "益。合計"]);
+        assert_eq!(label_lines("月間経常収益の合計", 56.0, &metrics, 1), ["月間経\u{2026}"]);
     }
 
     /// Split a `grid-template-*` value into its tokens, keeping bracketed line
@@ -1006,11 +1368,16 @@ mod tests {
                         column, "1",
                         "{case}: {class} must sit in the single explicit column",
                     );
-                    assert_eq!(
-                        style.get("max-width").map(String::as_str),
-                        Some("100%"),
-                        "{case}: {class} must cap its width at the column or unbreakable \
-                         content will bleed outside the card",
+                    // The value may also use the card's padding on each side.
+                    let cap = if class == "chartml-metric-value" {
+                        "calc(100% + var(--chartml-metric-card-padding, "
+                    } else {
+                        "100%"
+                    };
+                    assert!(
+                        style.get("max-width").is_some_and(|width| width.starts_with(cap)),
+                        "{case}: {class} must cap its width inside the card or unbreakable \
+                         content will bleed outside it",
                     );
                     cells.push((row, column));
                 }
@@ -1074,12 +1441,17 @@ mod tests {
         }
     }
 
+    /// The px a property is drawn at where the host sets no variable.
     fn px(style: &HashMap<String, String>, prop: &str) -> f64 {
-        let raw = style.get(prop).unwrap_or_else(|| panic!("missing {prop}"));
-        raw.strip_suffix("px")
-            .unwrap_or_else(|| panic!("{prop} {raw:?} is not a px length"))
-            .parse()
-            .unwrap_or_else(|_| panic!("{prop} {raw:?} is not a number"))
+        let value = style.get(prop).unwrap_or_else(|| panic!("no {prop} in {style:?}"));
+        let fallback = match value.split_once("var(--chartml-metric-") {
+            Some((_, rest)) => rest.split_once(", ").and_then(|(_, rest)| rest.split_once(')')).map(|(px, _)| px),
+            None => Some(value.as_str()),
+        };
+        fallback
+            .and_then(|v| v.strip_suffix("px"))
+            .and_then(|v| v.parse().ok())
+            .unwrap_or_else(|| panic!("{prop}: {value:?} is not a px length"))
     }
 
     fn span_style(children: &[ChartElement], class: &str) -> HashMap<String, String> {
@@ -1157,13 +1529,38 @@ mod tests {
             tall.get("grid-template-rows").map(String::as_str),
             Some("[label] minmax(2.5em, max-content) [value] 1fr [trend] minmax(20px, max-content)"),
         );
-        assert_eq!(tall.get("padding").map(String::as_str), Some("20px"));
+        assert_eq!(px(&tall, "padding"), 20.0);
 
         let (short, _) = render_metric_card("Revenue", true, 300.0, 149.0);
         assert_eq!(
             short.get("grid-template-rows").map(String::as_str),
             Some("[label] minmax(16px, max-content) [value] 1fr [trend] minmax(16px, max-content)"),
         );
-        assert_eq!(short.get("padding").map(String::as_str), Some("8px"));
+        assert_eq!(px(&short, "padding"), 8.0);
+    }
+
+    #[test]
+    fn the_value_size_follows_the_card_and_the_hosts_variables() {
+        let (card, children) = render_metric_card("Revenue", false, 300.0, 150.0);
+        assert_eq!(card.get("container-type").map(String::as_str), Some("inline-size"));
+        assert_eq!(card["padding"], "var(--chartml-metric-card-padding, 20px)");
+        let value = span_style(&children, "chartml-metric-value");
+        let size = &value["font-size"];
+        assert!(size.starts_with("max(14px, clamp(min(var(--chartml-metric-value-size, 36px), calc(100cqi / "), "{size}");
+        assert!(size.contains("var(--chartml-metric-card-padding, 20px)"), "{size}");
+        assert_eq!(value["overflow-wrap"], "anywhere");
+        // Only past the width the size allows: the padding on each side.
+        assert_eq!(value["width"], "max-content");
+        assert_eq!(
+            value["max-width"],
+            "calc(100% + var(--chartml-metric-card-padding, 20px) + var(--chartml-metric-card-padding, 20px))"
+        );
+    }
+
+    #[test]
+    fn a_value_is_estimated_by_its_longest_word() {
+        assert_eq!(longest_word_em("42"), f64::from(65 + 61) * 1.05 / 100.0);
+        assert_eq!(longest_word_em("1 000"), longest_word_em("000"));
+        assert_eq!(longest_word_em("値段"), 2.1);
     }
 }
