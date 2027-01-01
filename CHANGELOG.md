@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [6.3.0] - 2027-01-02
+
 ### Added
 
 - A chart with nothing to show draws a plain "No data" at its usual size, under
