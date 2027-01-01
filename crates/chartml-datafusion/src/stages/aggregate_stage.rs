@@ -6,13 +6,18 @@
 //! aggregate query, ordering the result by that column, and then stripping
 //! it from the final output.
 
+use std::collections::HashSet;
+use std::sync::Arc;
+
 use arrow::array::RecordBatch;
-use arrow::datatypes::SchemaRef;
+use arrow::datatypes::{DataType, SchemaRef};
 use chartml_core::error::ChartError;
 use chartml_core::spec::AggregateSpec;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion::common::DFSchema;
 use datafusion::functions::core::expr_fn::nullif;
-use datafusion::logical_expr::{Expr, LogicalPlan, Operator};
+use datafusion::logical_expr::expr_rewriter::NamePreserver;
+use datafusion::logical_expr::{cast, Aggregate, Expr, ExprSchemable, LogicalPlan, Operator};
 use datafusion::prelude::*;
 
 use crate::sql_builder;
@@ -99,12 +104,7 @@ async fn execute_plain(
     output_table: &str,
 ) -> Result<String, ChartError> {
     let sql = sql_builder::build_aggregate_sql(current_table, spec);
-    let mut query = statement(ctx, &sql).await?;
-    // Only measures with no dimensions give a row when nothing reaches them.
-    if spec.dimensions.is_empty() {
-        query = ratios_of_nothing(query).await?;
-    }
-    let (schema, batches) = collect(query).await?;
+    let (schema, batches) = run_aggregate(ctx, &sql, spec).await?;
     register_batches(ctx, output_table, schema, batches).await
 }
 
@@ -134,7 +134,7 @@ async fn execute_with_insertion_order(
     let order_expr = format!("\"{}\"", ROW_NUM_COL);
     let augmented_sql = inject_insertion_order(&base_sql, &select_expr, &order_expr);
 
-    let (schema, batches) = run_sql(ctx, &augmented_sql).await?;
+    let (schema, batches) = run_aggregate(ctx, &augmented_sql, spec).await?;
 
     // Step 4 — strip the __row_num__ column
     let (schema, batches) = strip_column(&schema, &batches, ROW_NUM_COL)?;
@@ -179,11 +179,13 @@ fn inject_insertion_order(sql: &str, order_alias: &str, order_expr: &str) -> Str
     result
 }
 
-/// When no row reaches the aggregate, a count is 0, and a whole-number division
-/// by it would fail the step, when a ratio of nothing has no value. So each
-/// divisor `d` then becomes `NULLIF(d, 0)`. A query that rows do reach is
-/// returned as it is.
-async fn ratios_of_nothing(query: DataFrame) -> Result<DataFrame, ChartError> {
+/// Execute an aggregate statement, its divisions made to give ratios.
+async fn run_aggregate(
+    ctx: &SessionContext,
+    sql: &str,
+    spec: &AggregateSpec,
+) -> Result<(SchemaRef, Vec<RecordBatch>), ChartError> {
+    let query = statement(ctx, sql).await?;
     let (state, plan) = query.into_parts();
     let mut input = None;
     let mut divides = false;
@@ -197,48 +199,97 @@ async fn ratios_of_nothing(query: DataFrame) -> Result<DataFrame, ChartError> {
         })
     })
     .map_err(sql_error)?;
-    match input {
-        Some(input) if divides => {
-            let rows = DataFrame::new(state.clone(), input)
-                .count()
-                .await
-                .map_err(collect_error)?;
-            let plan = if rows == 0 {
-                null_over_zero(plan).map_err(sql_error)?
-            } else {
-                plan
-            };
-            Ok(DataFrame::new(state, plan))
-        }
-        _ => Ok(DataFrame::new(state, plan)),
+    if !divides {
+        return collect(DataFrame::new(state, plan)).await;
     }
+    // Measures with no dimensions give a row even when no row reaches them.
+    let over_no_rows = match input {
+        Some(input) if spec.dimensions.is_empty() => {
+            let rows = DataFrame::new(state.clone(), input).count().await;
+            rows.map_err(collect_error)? == 0
+        }
+        _ => false,
+    };
+    let measures: HashSet<&str> = spec.measures.iter().map(|m| m.name.as_str()).collect();
+    let plan = ratios(plan, &measures, over_no_rows).map_err(sql_error)?;
+    collect(DataFrame::new(state, plan)).await
 }
 
 fn is_division(expr: &Expr) -> bool {
     matches!(expr, Expr::BinaryExpr(binary) if binary.op == Operator::Divide)
 }
 
-/// `plan` with each divisor `d` of its projections and filters made
-/// `NULLIF(d, 0)`.
-fn null_over_zero(plan: LogicalPlan) -> datafusion::error::Result<LogicalPlan> {
+/// `plan` with the divisions of its measures giving ratios. Whole numbers divide
+/// into decimals, with no value for a divisor of 0, where this engine would drop
+/// the fraction or fail. Over no rows every divisor of 0 gives no value. What
+/// chooses and groups the input rows is left as it is.
+fn ratios(
+    plan: LogicalPlan,
+    measures: &HashSet<&str>,
+    over_no_rows: bool,
+) -> datafusion::error::Result<LogicalPlan> {
     plan.transform_up(|node| {
-        if !matches!(node, LogicalPlan::Projection(_) | LogicalPlan::Filter(_)) {
-            return Ok(Transformed::no(node));
-        }
-        node.map_expressions(|expr| {
-            expr.transform_up(|expr| {
-                Ok(match expr {
-                    Expr::BinaryExpr(mut binary) if binary.op == Operator::Divide => {
-                        binary.right = Box::new(nullif(*binary.right, lit(0_i64)));
-                        Transformed::yes(Expr::BinaryExpr(binary))
-                    }
-                    other => Transformed::no(other),
-                })
-            })
-        })?
-        .map_data(LogicalPlan::recompute_schema)
+        let schema = match node.inputs().first() {
+            Some(input) => Arc::clone(input.schema()),
+            None => Arc::clone(node.schema()),
+        };
+        // Other parts of the plan read an expression by its name, which stays.
+        let names = NamePreserver::new(&node);
+        let divided = |expr: Expr| -> datafusion::error::Result<Transformed<Expr>> {
+            let name = names.save(&expr);
+            let divided = expr.transform_up(|expr| divide(expr, &schema, over_no_rows))?;
+            Ok(divided.update_data(|expr| name.restore(expr)))
+        };
+        let node = match node {
+            LogicalPlan::Aggregate(aggregate) => {
+                let aggregated = aggregate
+                    .aggr_expr
+                    .into_iter()
+                    .map(|expr| divided(expr).map(|expr| expr.data))
+                    .collect::<datafusion::error::Result<Vec<_>>>()?;
+                let aggregate =
+                    Aggregate::try_new(aggregate.input, aggregate.group_expr, aggregated)?;
+                Transformed::yes(LogicalPlan::Aggregate(aggregate))
+            }
+            // `HAVING` is the filter on the results of the aggregate.
+            LogicalPlan::Filter(ref filter)
+                if matches!(filter.input.as_ref(), LogicalPlan::Aggregate(_)) =>
+            {
+                node.map_expressions(divided)?
+            }
+            LogicalPlan::Projection(_) => node.map_expressions(|expr| match &expr {
+                Expr::Alias(alias) if measures.contains(alias.name.as_str()) => divided(expr),
+                _ => Ok(Transformed::no(expr)),
+            })?,
+            other => Transformed::no(other),
+        };
+        node.map_data(LogicalPlan::recompute_schema)
     })
     .map(|transformed| transformed.data)
+}
+
+/// The division `expr` as [`ratios`] describes it; any other `expr` as it is.
+fn divide(
+    expr: Expr,
+    schema: &DFSchema,
+    over_no_rows: bool,
+) -> datafusion::error::Result<Transformed<Expr>> {
+    let Expr::BinaryExpr(mut binary) = expr else {
+        return Ok(Transformed::no(expr));
+    };
+    if binary.op != Operator::Divide {
+        return Ok(Transformed::no(Expr::BinaryExpr(binary)));
+    }
+    let whole =
+        binary.left.get_type(schema)?.is_integer() && binary.right.get_type(schema)?.is_integer();
+    if !whole && !over_no_rows {
+        return Ok(Transformed::no(Expr::BinaryExpr(binary)));
+    }
+    if whole {
+        binary.left = Box::new(cast(*binary.left, DataType::Float64));
+    }
+    binary.right = Box::new(nullif(*binary.right, lit(0_i64)));
+    Ok(Transformed::yes(Expr::BinaryExpr(binary)))
 }
 
 fn sql_error(e: datafusion::error::DataFusionError) -> ChartError {
@@ -256,14 +307,6 @@ async fn statement(ctx: &SessionContext, sql: &str) -> Result<DataFrame, ChartEr
 
 async fn collect(query: DataFrame) -> Result<(SchemaRef, Vec<RecordBatch>), ChartError> {
     collect_with_schema(query).await.map_err(collect_error)
-}
-
-/// Execute a SQL statement and return its schema and record batches.
-async fn run_sql(
-    ctx: &SessionContext,
-    sql: &str,
-) -> Result<(SchemaRef, Vec<RecordBatch>), ChartError> {
-    collect(statement(ctx, sql).await?).await
 }
 
 /// Remove a column by name from the schema and every batch.

@@ -1,6 +1,8 @@
 use crate::data::{get_f64, get_string, DataTable, Row};
 use crate::error::ChartError;
 use crate::spec::{AggregateSpec, Dimension, FilterGroup, FilterRule, SortSpec, TransformSpec};
+use arrow::datatypes::DataType;
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 /// Apply transforms to data.
@@ -21,10 +23,9 @@ pub(crate) fn apply_transforms_to_table(
     spec: &TransformSpec,
 ) -> Result<DataTable, ChartError> {
     if let Some(agg) = &spec.aggregate {
-        if table.num_rows() == 0 {
-            check_source_columns(table, agg)?;
-        }
+        check_source_columns(table, agg)?;
     }
+    let spec = &with_timestamp_bounds(table, spec);
     let rows = apply_transforms(table.to_rows(), spec)?;
     if !rows.is_empty() {
         return DataTable::from_rows(&rows);
@@ -41,9 +42,100 @@ pub(crate) fn apply_transforms_to_table(
     DataTable::from_rows_with_columns(&columns, &rows)
 }
 
-/// Fails when an aggregate over no rows names a column its input does not have.
-/// With no rows there is no value to show that the name is wrong. An input of
-/// which no column is known passes, and so does an expression.
+/// `spec` with each time a filter compares a timestamp column with written as
+/// the rows write that column, so that it is compared as a time, as in SQL: a
+/// date is its midnight. The rows hold timestamps as text, so this has to come
+/// from the column's type. The operators on text are left as written.
+fn with_timestamp_bounds<'a>(table: &DataTable, spec: &'a TransformSpec) -> Cow<'a, TransformSpec> {
+    let mut spec = Cow::Borrowed(spec);
+    let Some(AggregateSpec {
+        filters: Some(filters),
+        dimensions,
+        ..
+    }) = &spec.aggregate
+    else {
+        return spec;
+    };
+    let schema = table.schema();
+    // The rules to rewrite, each with whether its column has a time zone.
+    let timestamps: Vec<(usize, bool)> = filters
+        .rules
+        .iter()
+        .enumerate()
+        .filter(|(_, rule)| {
+            !matches!(
+                rule.operator.as_str(),
+                "contains" | "startsWith" | "endsWith"
+            )
+        })
+        .filter_map(|(index, rule)| {
+            let column = dimensions
+                .iter()
+                .find(|d| dimension_name(d) == rule.field)
+                .map_or(rule.field.as_str(), dimension_column);
+            match schema.field_with_name(column).ok()?.data_type() {
+                DataType::Timestamp(_, zone) => Some((index, zone.is_some())),
+                _ => None,
+            }
+        })
+        .collect();
+    if timestamps.is_empty() {
+        return spec;
+    }
+    let written = spec
+        .to_mut()
+        .aggregate
+        .as_mut()
+        .and_then(|aggregate| aggregate.filters.as_mut());
+    if let Some(filters) = written {
+        for (index, zoned) in timestamps {
+            match &mut filters.rules[index].value {
+                Some(serde_json::Value::Array(values)) => {
+                    values.iter_mut().for_each(|v| as_timestamp(v, zoned))
+                }
+                Some(value) => as_timestamp(value, zoned),
+                None => {}
+            }
+        }
+    }
+    spec
+}
+
+/// A date, or a date and time, written as a timestamp column's rows are; any
+/// other value as it is. A time written with an offset is taken to UTC.
+fn as_timestamp(value: &mut serde_json::Value, zoned: bool) {
+    use chrono::{DateTime, NaiveDate, NaiveDateTime, Timelike};
+
+    let serde_json::Value::String(text) = value else {
+        return;
+    };
+    let offset = text.replacen(' ', "T", 1);
+    let written = offset.strip_suffix('Z').unwrap_or(&offset);
+    let time = DateTime::parse_from_rfc3339(&offset)
+        .map(|time| time.naive_utc())
+        .or_else(|_| NaiveDateTime::parse_from_str(written, "%Y-%m-%dT%H:%M:%S%.f"))
+        .or_else(|_| NaiveDateTime::parse_from_str(written, "%Y-%m-%dT%H:%M"))
+        .ok()
+        .or_else(|| {
+            let date = NaiveDate::parse_from_str(written, "%Y-%m-%d").ok()?;
+            date.and_hms_opt(0, 0, 0)
+        });
+    let Some(time) = time else {
+        return;
+    };
+    let mut row = time.format("%Y-%m-%dT%H:%M:%S").to_string();
+    if time.nanosecond() != 0 {
+        row.push_str(&format!(".{:03}", time.nanosecond() / 1_000_000));
+    }
+    if zoned {
+        row.push('Z');
+    }
+    *text = row;
+}
+
+/// Fails when an aggregate names a column its input does not have, which would
+/// otherwise read as empty. An input of which no column is known passes, and so
+/// does an expression. A filter may also name a dimension or a measure.
 fn check_source_columns(table: &DataTable, spec: &AggregateSpec) -> Result<(), ChartError> {
     let columns = table.field_names();
     if columns.is_empty() {
@@ -51,7 +143,16 @@ fn check_source_columns(table: &DataTable, spec: &AggregateSpec) -> Result<(), C
     }
     let dimensions = spec.dimensions.iter().map(dimension_column);
     let measures = spec.measures.iter().filter_map(|m| m.column.as_deref());
-    for name in dimensions.chain(measures) {
+    let filtered = spec
+        .filters
+        .iter()
+        .flat_map(|filters| &filters.rules)
+        .map(|rule| rule.field.as_str())
+        .filter(|field| {
+            !spec.measures.iter().any(|m| m.name == *field)
+                && !spec.dimensions.iter().any(|d| dimension_name(d) == *field)
+        });
+    for name in dimensions.chain(measures).chain(filtered) {
         if !name.contains(['(', '*']) && !table.has_field(name) {
             return Err(ChartError::DataError(format!("column `{name}` not found")));
         }
@@ -98,6 +199,31 @@ fn aggregate(data: &[Row], spec: &AggregateSpec) -> Result<Vec<Row>, ChartError>
     let dim_fields: Vec<String> = spec.dimensions.iter().map(dimension_name).collect();
 
     let dim_columns: Vec<&str> = spec.dimensions.iter().map(dimension_column).collect();
+
+    // As SQL's WHERE and HAVING, a rule on a measure chooses among the results
+    // and any other chooses among the input rows.
+    let (mut having, mut chosen) = (None, None);
+    if let Some(filters) = &spec.filters {
+        let (on_measures, mut on_input): (Vec<FilterRule>, Vec<FilterRule>) = filters
+            .rules
+            .iter()
+            .cloned()
+            .partition(|rule| spec.measures.iter().any(|m| m.name == rule.field));
+        for rule in &mut on_input {
+            if let Some(dimension) = spec.dimensions.iter().find(|d| dimension_name(d) == rule.field) {
+                rule.field = dimension_column(dimension).to_string();
+            }
+        }
+        let group = |rules: Vec<FilterRule>| {
+            (!rules.is_empty()).then(|| FilterGroup {
+                combinator: filters.combinator.clone(),
+                rules,
+            })
+        };
+        having = group(on_measures);
+        chosen = group(on_input).map(|where_| apply_filters(data.to_vec(), &where_));
+    }
+    let data = chosen.as_deref().unwrap_or(data);
 
     // 2. Group rows by dimension values, preserving first-occurrence order of group keys.
     let mut groups: HashMap<Vec<String>, Vec<&Row>> = HashMap::new();
@@ -153,13 +279,9 @@ fn aggregate(data: &[Row], spec: &AggregateSpec) -> Result<Vec<Row>, ChartError>
         result.push(out_row);
     }
 
-    // 4. Apply filters (if any)
-    if let Some(ref filters) = spec.filters {
-        if data.is_empty() {
-            result.retain(|row| passes_over_no_rows(row, filters));
-        } else {
-            result = apply_filters(result, filters);
-        }
+    // 4. Apply the rules on measures (if any)
+    if let Some(ref filters) = having {
+        result = apply_filters(result, filters);
     }
 
     // 5. Apply sort (if any)
@@ -287,46 +409,16 @@ fn evaluate_expression(row: &Row, expr: &str, over_no_rows: bool) -> Result<Opti
 }
 
 fn apply_filters(data: Vec<Row>, filters: &FilterGroup) -> Vec<Row> {
-    let is_and = filters.combinator.as_deref() != Some("or");
-
     data.into_iter()
-        .filter(|row| {
-            let results: Vec<bool> = filters.rules.iter().map(|rule| eval_filter_rule(row, rule)).collect();
-
-            if is_and {
-                results.iter().all(|&r| r)
-            } else {
-                results.iter().any(|&r| r)
-            }
-        })
+        .filter(|row| passes_filters(row, filters))
         .collect()
 }
 
-/// Whether the one row of an aggregate over no rows passes `filters`, as in SQL.
-/// A rule on an input column chose among rows there are none of, so only the
-/// rules on the row's own values apply, and an empty value passes only `isNull`.
-fn passes_over_no_rows(row: &Row, filters: &FilterGroup) -> bool {
+fn passes_filters(row: &Row, filters: &FilterGroup) -> bool {
     let mut results = filters
         .rules
         .iter()
-        .filter_map(|rule| row.get(&rule.field).map(|value| (rule, value)))
-        .map(|(rule, value)| {
-            let listed = rule.value.as_ref().and_then(|v| v.as_array());
-            match rule.operator.as_str() {
-                _ if value.is_null() => rule.operator == "isNull",
-                "notIn" => !listed.is_some_and(|list| list.iter().any(|v| same_value(value, v))),
-                "between" => match listed.map(Vec::as_slice) {
-                    Some([low, high]) => {
-                        compare_values(Some(value), Some(low), |a, b| a >= b)
-                            && compare_values(Some(value), Some(high), |a, b| a <= b)
-                    }
-                    _ => true,
-                },
-                // A number holds no text.
-                "startsWith" | "endsWith" => false,
-                _ => eval_filter_rule(row, rule),
-            }
-        })
+        .filter_map(|rule| eval_filter_rule(row, rule))
         .peekable();
     if results.peek().is_none() {
         true
@@ -337,75 +429,93 @@ fn passes_over_no_rows(row: &Row, filters: &FilterGroup) -> bool {
     }
 }
 
-fn eval_filter_rule(row: &Row, rule: &FilterRule) -> bool {
-    let field_val = row.get(&rule.field);
+/// Whether `row` passes `rule`, as in SQL, where an empty value passes only
+/// `isNull`. `None` for a rule that chooses nothing: an unknown operator, or a
+/// `between` without its two ends.
+fn eval_filter_rule(row: &Row, rule: &FilterRule) -> Option<bool> {
+    use std::cmp::Ordering;
 
+    let value = row.get(&rule.field).filter(|value| !value.is_null());
     match rule.operator.as_str() {
-        "isNull" => field_val.is_none() || field_val == Some(&serde_json::Value::Null),
-        "isNotNull" => field_val.is_some() && field_val != Some(&serde_json::Value::Null),
-        "=" | "==" => rule
-            .value
-            .as_ref()
-            .is_some_and(|v| field_val.is_some_and(|field| same_value(field, v))),
-        "!=" => rule
-            .value
-            .as_ref()
-            .is_some_and(|v| !field_val.is_some_and(|field| same_value(field, v))),
-        ">" => compare_values(field_val, rule.value.as_ref(), |a, b| a > b),
-        ">=" => compare_values(field_val, rule.value.as_ref(), |a, b| a >= b),
-        "<" => compare_values(field_val, rule.value.as_ref(), |a, b| a < b),
-        "<=" => compare_values(field_val, rule.value.as_ref(), |a, b| a <= b),
-        "in" => {
-            if let (Some(fv), Some(serde_json::Value::Array(arr))) =
-                (field_val, rule.value.as_ref())
-            {
-                arr.iter().any(|v| same_value(fv, v))
-            } else {
-                false
+        "isNull" => return Some(value.is_none()),
+        "isNotNull" => return Some(value.is_some()),
+        _ => {}
+    }
+    let written = rule.value.as_ref();
+    // A single value stands for a list of one.
+    let listed = written.map(|v| v.as_array().map_or_else(|| std::slice::from_ref(v), Vec::as_slice));
+    // Whether the row's value orders against `other` in a way `wanted` accepts.
+    let compares = |other: Option<&serde_json::Value>, wanted: fn(Ordering) -> bool| {
+        value
+            .zip(other)
+            .and_then(|(value, other)| order_values(value, other))
+            .is_some_and(wanted)
+    };
+    let text = || value.map(value_text);
+    let pattern = written.and_then(|v| v.as_str()).unwrap_or("");
+    Some(match rule.operator.as_str() {
+        "=" | "==" => compares(written, Ordering::is_eq),
+        "!=" => compares(written, Ordering::is_ne),
+        ">" => compares(written, Ordering::is_gt),
+        ">=" => compares(written, Ordering::is_ge),
+        "<" => compares(written, Ordering::is_lt),
+        "<=" => compares(written, Ordering::is_le),
+        "in" => listed.is_some_and(|list| list.iter().any(|v| compares(Some(v), Ordering::is_eq))),
+        "notIn" => listed.is_some_and(|list| {
+            list.is_empty()
+                || value.is_some() && list.iter().all(|v| compares(Some(v), Ordering::is_ne))
+        }),
+        "between" => match written.and_then(|v| v.as_array()).map(Vec::as_slice) {
+            Some([low, high]) => {
+                compares(Some(low), Ordering::is_ge) && compares(Some(high), Ordering::is_le)
             }
-        }
-        "contains" => {
-            if let (Some(serde_json::Value::String(fv)), Some(serde_json::Value::String(rv))) =
-                (field_val, rule.value.as_ref())
-            {
-                fv.contains(rv.as_str())
-            } else {
-                false
-            }
-        }
-        _ => true, // unknown operator, pass through
+            _ => return None,
+        },
+        "contains" => text().is_some_and(|text| text.contains(pattern)),
+        "startsWith" => text().is_some_and(|text| text.starts_with(pattern)),
+        "endsWith" => text().is_some_and(|text| text.ends_with(pattern)),
+        _ => return None,
+    })
+}
+
+/// A value as text: a whole number has no decimal point.
+fn value_text(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Number(n) => match n.as_f64() {
+            Some(float) if n.is_f64() => float.to_string(),
+            _ => n.to_string(),
+        },
+        other => other.to_string(),
     }
 }
 
-/// Whether two values are equal. Numbers are compared by their value, so that a
-/// computed `2.0` equals a written `2`; a number never equals text.
-fn same_value(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+/// How two values order: numbers by their value, anything else as text. `None`
+/// where there is nothing to compare.
+fn order_values(a: &serde_json::Value, b: &serde_json::Value) -> Option<std::cmp::Ordering> {
     use serde_json::Value;
     match (a, b) {
+        (Value::Null, _) | (_, Value::Null) => None,
         (Value::Number(a), Value::Number(b)) => match (a.as_i64(), b.as_i64()) {
             // Whole numbers that fit an `i64` stay exact.
-            (Some(a), Some(b)) => a == b,
-            _ => a.as_f64() == b.as_f64(),
+            (Some(a), Some(b)) => Some(a.cmp(&b)),
+            _ => a.as_f64()?.partial_cmp(&b.as_f64()?),
         },
-        _ => a == b,
+        _ => {
+            let (a, b) = (value_text(a), value_text(b));
+            // Two UTC timestamps order by their time, fraction or not.
+            match (utc_time(&a), utc_time(&b)) {
+                (Some(a), Some(b)) => Some(a.cmp(b)),
+                _ => Some(a.cmp(&b)),
+            }
+        }
     }
 }
 
-fn compare_values(
-    field: Option<&serde_json::Value>,
-    rule_val: Option<&serde_json::Value>,
-    cmp: impl Fn(f64, f64) -> bool,
-) -> bool {
-    match (field, rule_val) {
-        (Some(serde_json::Value::Number(a)), Some(serde_json::Value::Number(b))) => {
-            if let (Some(fa), Some(fb)) = (a.as_f64(), b.as_f64()) {
-                cmp(fa, fb)
-            } else {
-                false
-            }
-        }
-        _ => false,
-    }
+/// The time of a UTC timestamp's text, without its `Z`.
+fn utc_time(text: &str) -> Option<&str> {
+    text.strip_suffix('Z')
+        .filter(|time| time.as_bytes().get(10) == Some(&b'T'))
 }
 
 fn apply_sort(data: &mut [Row], sorts: &[SortSpec]) {
@@ -444,6 +554,10 @@ mod tests {
             .into_iter()
             .map(|(k, v)| (k.to_string(), v))
             .collect()
+    }
+
+    fn rule_passes(row: &Row, rule: &FilterRule) -> bool {
+        eval_filter_rule(row, rule).expect("a rule that chooses")
     }
 
     fn sales_data() -> Vec<Row> {
@@ -541,9 +655,48 @@ mod tests {
         assert_eq!(regions_counting("==", json!(1.0)), ["East"]);
         assert_eq!(regions_counting("!=", json!(2)), ["East"]);
         assert_eq!(regions_counting("in", json!([1, 3])), ["East"]);
-        // Text is not turned into a number.
-        assert!(regions_counting("=", json!("2")).is_empty());
-        assert_eq!(regions_counting("!=", json!("2")), ["North", "South", "East"]);
+        // Against text a number is read as text, as in SQL.
+        assert_eq!(regions_counting("=", json!("2")), ["North", "South"]);
+        assert_eq!(regions_counting("!=", json!("2")), ["East"]);
+    }
+
+    #[test]
+    fn a_date_compared_with_a_timestamp_is_its_midnight() {
+        use arrow::array::{ArrayRef, Int64Array, RecordBatch, TimestampSecondArray};
+        use std::sync::Arc;
+
+        // Midnight on 30 and 31 January 2024, and noon on the 31st.
+        let at = vec![1_706_572_800, 1_706_659_200, 1_706_702_400];
+        for zone in [None, Some("UTC")] {
+            let times = TimestampSecondArray::from(at.clone()).with_timezone_opt(zone);
+            let batch = RecordBatch::try_from_iter([
+                ("at", Arc::new(times) as ArrayRef),
+                ("n", Arc::new(Int64Array::from(vec![1, 2, 4])) as ArrayRef),
+            ])
+            .unwrap();
+            let table = DataTable::from_record_batch(batch);
+            for (operator, value, sum) in [
+                ("=", json!("2024-01-31"), 2.0),
+                ("<=", json!("2024-01-31"), 3.0),
+                (">", json!("2024-01-31"), 4.0),
+                ("between", json!(["2024-01-01", "2024-01-31"]), 3.0),
+                ("in", json!(["2024-01-30"]), 1.0),
+                ("<=", json!("2024-01-31 00:00:00"), 3.0),
+                (">", json!("2024-01-31T00:00:00.000Z"), 4.0),
+                ("startsWith", json!("2024-01-31"), 6.0),
+                ("contains", json!("01-30"), 1.0),
+                ("<=", json!("2024-01-31 11:59"), 3.0),
+                (">=", json!("2024-01-31T13:00:00+01:00"), 4.0),
+            ] {
+                let spec: TransformSpec = serde_json::from_value(json!({ "aggregate": {
+                    "measures": [{ "column": "n", "aggregation": "sum", "name": "s" }],
+                    "filters": { "rules": [{ "field": "at", "operator": operator, "value": value }] },
+                }}))
+                .unwrap();
+                let result = apply_transforms_to_table(&table, &spec).unwrap();
+                assert_eq!(result.get_f64(0, "s"), Some(sum), "{zone:?}: {operator}");
+            }
+        }
     }
 
     #[test]
@@ -1007,14 +1160,14 @@ mod tests {
             operator: "contains".to_string(),
             value: Some(json!("World")),
         };
-        assert!(eval_filter_rule(&row, &rule));
+        assert!(rule_passes(&row, &rule));
 
         let rule_miss = FilterRule {
             field: "name".to_string(),
             operator: "contains".to_string(),
             value: Some(json!("xyz")),
         };
-        assert!(!eval_filter_rule(&row, &rule_miss));
+        assert!(!rule_passes(&row, &rule_miss));
     }
 
     #[test]
@@ -1034,14 +1187,14 @@ mod tests {
             value: None,
         };
 
-        assert!(!eval_filter_rule(&row_with, &rule_null));
-        assert!(eval_filter_rule(&row_with, &rule_not_null));
+        assert!(!rule_passes(&row_with, &rule_null));
+        assert!(rule_passes(&row_with, &rule_not_null));
 
-        assert!(eval_filter_rule(&row_null, &rule_null));
-        assert!(!eval_filter_rule(&row_null, &rule_not_null));
+        assert!(rule_passes(&row_null, &rule_null));
+        assert!(!rule_passes(&row_null, &rule_not_null));
 
-        assert!(eval_filter_rule(&row_missing, &rule_null));
-        assert!(!eval_filter_rule(&row_missing, &rule_not_null));
+        assert!(rule_passes(&row_missing, &rule_null));
+        assert!(!rule_passes(&row_missing, &rule_not_null));
     }
 
     #[test]
@@ -1052,21 +1205,21 @@ mod tests {
             operator: "!=".to_string(),
             value: Some(json!("B")),
         };
-        assert!(eval_filter_rule(&row, &rule));
+        assert!(rule_passes(&row, &rule));
 
         let rule_same = FilterRule {
             field: "x".to_string(),
             operator: "!=".to_string(),
             value: Some(json!("A")),
         };
-        assert!(!eval_filter_rule(&row, &rule_same));
+        assert!(!rule_passes(&row, &rule_same));
     }
 
     #[test]
     fn filter_lte_gte() {
         let row = make_row(vec![("v", json!(10))]);
 
-        assert!(eval_filter_rule(
+        assert!(rule_passes(
             &row,
             &FilterRule {
                 field: "v".to_string(),
@@ -1074,7 +1227,7 @@ mod tests {
                 value: Some(json!(10)),
             }
         ));
-        assert!(eval_filter_rule(
+        assert!(rule_passes(
             &row,
             &FilterRule {
                 field: "v".to_string(),
@@ -1082,7 +1235,7 @@ mod tests {
                 value: Some(json!(10)),
             }
         ));
-        assert!(!eval_filter_rule(
+        assert!(!rule_passes(
             &row,
             &FilterRule {
                 field: "v".to_string(),

@@ -45,14 +45,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The built-in aggregate's `=`, `!=` and `in` filters compare numbers by value,
   so `2.0` in the data equals a written `2`. A chart filtered on a number may
   now show rows it wrongly left out, or leave out rows it wrongly showed.
+- The built-in aggregate applies a filter on an input column to the rows before
+  aggregating them, as DataFusion does, instead of to the results, where it
+  dropped every row. It also refuses a measure, dimension or filter column that
+  the data does not have, which read as empty or zero. Charts can show
+  different, correct numbers.
+- The built-in aggregate's filters follow SQL: `between`, `notIn`,
+  `startsWith` and `endsWith` apply instead of being ignored, `<`, `>`, `<=`
+  and `>=` order text and dates too, and an empty value passes only `isNull`.
+  A number compared with text is read as text, so `"2"` equals 2, and a date
+  compared with a timestamp is its midnight.
+  As in DataFusion, rules on measures and rules on other columns are two
+  groups, and with the `or` combinator a row must still pass each group.
+- DataFusion divides whole numbers in a measure's expression into decimals, as
+  the built-in engine does, so 1 of 4 is 0.25 and no longer 0; dividing them by
+  0 gives no value instead of failing. Charts can show different, correct
+  numbers.
 - A `variance` aggregation run by DataFusion computes the sample variance
   instead of failing.
 - The built-in aggregate gives one row for measures with no dimensions over no
   rows, as SQL does: `count` and `countDistinct` are 0, every other
   aggregation is empty, and so is a ratio of them. A ratio of counts that a
   DataFusion aggregate filtered down to no rows is empty too, where it failed.
-- The built-in aggregate over no rows, with or without dimensions, refuses a
-  column that the source does not have.
 - A SQL, aggregate or forecast step whose result has no rows now succeeds and
   keeps its columns, instead of failing.
 - A synchronous render of a source that has to be fetched now says so, and an

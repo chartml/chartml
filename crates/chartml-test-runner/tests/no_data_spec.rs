@@ -219,13 +219,27 @@ fn no_data_keeps_the_chart_height() {
     assert!(svg.contains("height=\"260\""), "{svg}");
 }
 
+/// A theme whose fonts are installed wherever these tests run. A picture paints
+/// no text in a font the machine does not have.
+fn installed_fonts() -> Theme {
+    let fonts = "Arial, Helvetica, 'Liberation Sans', 'DejaVu Sans'".to_string();
+    // `Theme` is `#[non_exhaustive]`, so its fields are set one at a time.
+    let mut theme = Theme::default();
+    theme.title_font_family = fonts.clone();
+    theme.label_font_family = fonts.clone();
+    theme.data_label_font_family = fonts.clone();
+    theme.numeric_font_family = fonts.clone();
+    theme.legend_font_family = fonts;
+    theme
+}
+
 /// The server's pictures are drawn by a rasterizer that paints SVG only, so
 /// the words must be SVG: a change of their colour has to change the picture.
 #[test]
 fn no_data_is_painted_in_the_png_of_every_chart_type() {
     let png = |kind: &str, colour: &str| {
         let mut chartml = chartml();
-        let mut theme = Theme::default();
+        let mut theme = installed_fonts();
         theme.text_secondary = colour.into();
         chartml.set_theme(theme);
         render_to_png(&chartml, &spec(kind, "[]", None, fields(kind)), 400, 200, 72)
@@ -240,7 +254,9 @@ fn no_data_is_painted_in_the_png_of_every_chart_type() {
 fn the_label_of_a_metric_with_no_value_is_painted_in_its_png() {
     let png = |label: &str| {
         let visualize = format!("  value: value\n  label: {label}\n");
-        render_to_png(&chartml(), &spec("metric", "[]", None, &visualize), 400, 150, 72)
+        let mut chartml = chartml();
+        chartml.set_theme(installed_fonts());
+        render_to_png(&chartml, &spec("metric", "[]", None, &visualize), 400, 150, 72)
             .expect("png")
     };
     assert!(png("Revenue") != png("Signups"), "the label is not painted");
