@@ -1,3 +1,4 @@
+use crate::lookup::{first_rows, first_series_rows, first_series_values, positions, stacks};
 use chartml_core::data::DataTable;
 use chartml_core::element::{paint_class, ChartElement, ElementData, TextAnchor, TextRole, TextStyle, Transform, ViewBox, emit_dot_halo_if_enabled};
 use chartml_core::error::ChartError;
@@ -288,16 +289,22 @@ pub(crate) fn build_bar_element(
 }
 
 /// Stacks each category's positive values up from zero and its negative ones
-/// down from it, so that no segment covers another.
+/// down from it, so that no segment covers another. `values` holds the pairs of
+/// category and series to stack, as [`StackLayout::layout_present`] takes them.
+///
+/// [`StackLayout::layout_present`]: chartml_core::layout::stack::StackLayout::layout_present
 fn stack_by_sign(
     categories: &[String],
     series_names: &[String],
-    values: &[Vec<f64>],
+    values: &[Vec<(usize, f64)>],
 ) -> Vec<chartml_core::layout::stack::StackedPoint> {
     use chartml_core::layout::stack::StackLayout;
     let side = |keep: fn(f64) -> f64| {
-        let kept: Vec<Vec<f64>> = values.iter().map(|series| series.iter().map(|v| keep(*v)).collect()).collect();
-        StackLayout::new().layout(categories, series_names, &kept)
+        let kept: Vec<Vec<(usize, f64)>> = values
+            .iter()
+            .map(|stack| stack.iter().map(|&(series, v)| (series, keep(v))).collect())
+            .collect();
+        StackLayout::new().layout_present(categories, series_names, &kept)
     };
     side(|v| v.max(0.0))
         .into_iter()
@@ -551,22 +558,15 @@ pub fn render_bar(data: &DataTable, config: &ChartConfig) -> Result<ChartElement
     // JS computes finalMarginLeft from actual y-axis tick label widths; we approximate here.
     let (prelim_data_min, prelim_data_max): (f64, f64) = if let Some(ref color_f) = color_field {
         if is_stacked {
-            let groups = data.group_by(color_f);
             let series_names = data.unique_values(color_f);
-            let stacked_vals: Vec<f64> = categories.iter().flat_map(|cat| {
-                let values: Vec<f64> = series_names.iter().map(|s| {
-                    groups.get(s).and_then(|series_data| {
-                        (0..series_data.num_rows()).find_map(|i| {
-                            if series_data.get_string(i, &category_field).as_deref() == Some(cat.as_str()) {
-                                series_data.get_f64(i, &value_field)
-                            } else {
-                                None
-                            }
-                        })
-                    }).unwrap_or(0.0)
-                }).collect();
-                [sum_below_zero(&values), values.iter().map(|v| v.max(0.0)).sum()]
-            }).collect();
+            let series_values = first_series_values(data, &category_field, color_f, &value_field);
+            let stacked_vals: Vec<f64> = stacks(&categories, &series_names, &series_values, |&v| v)
+                .iter()
+                .flat_map(|stack| {
+                    let values: Vec<f64> = stack.iter().map(|&(_, value)| value).collect();
+                    [sum_below_zero(&values), values.iter().map(|v| v.max(0.0)).sum()]
+                })
+                .collect();
             let mn = stacked_vals.iter().cloned().fold(f64::INFINITY, f64::min);
             let mx = stacked_vals.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
             (mn, mx)
@@ -1063,39 +1063,20 @@ fn render_multi_series_bars(
     use chartml_core::layout::stack::{StackLayout, StackOffset};
 
     let series_names = data.unique_values(color_field);
-    let groups = data.group_by(color_field);
+    let series_positions = positions(&series_names);
 
     let mut elements = Vec::new();
 
     if is_stacked {
-        // Build values matrix: values[series_idx][category_idx]
-        let mut values_matrix: Vec<Vec<f64>> = Vec::new();
-        for series in &series_names {
-            let mut series_vals = Vec::new();
-            let series_data = groups.get(series);
-            for cat in categories {
-                let val = series_data
-                    .map(|sd| {
-                        (0..sd.num_rows())
-                            .find_map(|i| {
-                                if sd.get_string(i, category_field).as_deref() == Some(cat.as_str()) {
-                                    sd.get_f64(i, value_field)
-                                } else {
-                                    None
-                                }
-                            })
-                            .unwrap_or(0.0)
-                    })
-                    .unwrap_or(0.0);
-                series_vals.push(val);
-            }
-            values_matrix.push(series_vals);
-        }
+        let series_values = first_series_values(data, category_field, color_field, value_field);
+        let present = stacks(categories, &series_names, &series_values, |&v| v);
+        // Every category has its column, with or without a segment in it.
+        let columns: &[String] = if series_names.is_empty() { &[] } else { categories };
 
         let stacked_points = if is_normalized {
-            StackLayout::new().offset(StackOffset::Normalize).layout(categories, &series_names, &values_matrix)
+            StackLayout::new().offset(StackOffset::Normalize).layout_present(categories, &series_names, &present)
         } else {
-            stack_by_sign(categories, &series_names, &values_matrix)
+            stack_by_sign(categories, &series_names, &present)
         };
         let stack_positions = compute_stack_positions(&stacked_points);
 
@@ -1120,7 +1101,8 @@ fn render_multi_series_bars(
             let y_inset = (band.bandwidth() - bar_render_height) / 2.0;
             let baseline_x = linear.map(effective_min.max(0.0));
 
-            let mut column_map: IndexMap<String, Vec<ChartElement>> = IndexMap::new();
+            let mut column_map: IndexMap<String, Vec<ChartElement>> =
+                columns.iter().map(|c| (c.clone(), Vec::new())).collect();
             for point in &stacked_points {
                 let y = match band.map(&point.key) {
                     Some(y) => y,
@@ -1130,7 +1112,7 @@ fn render_multi_series_bars(
                 let x_right = linear.map(point.y1);
                 let bar_width = (x_right - x_left).abs();
 
-                let series_idx = series_names.iter().position(|s| s == &point.series).unwrap_or(0);
+                let series_idx = series_positions.get(point.series.as_str()).copied().unwrap_or(0);
                 let fill = config
                     .colors
                     .get(series_idx)
@@ -1180,7 +1162,8 @@ fn render_multi_series_bars(
             let x_inset = (band.bandwidth() - bar_render_width) / 2.0;
             let baseline_y = linear.map(effective_min.max(0.0));
 
-            let mut column_map: IndexMap<String, Vec<ChartElement>> = IndexMap::new();
+            let mut column_map: IndexMap<String, Vec<ChartElement>> =
+                columns.iter().map(|c| (c.clone(), Vec::new())).collect();
             for point in &stacked_points {
                 let x = match band.map(&point.key) {
                     Some(x) => x,
@@ -1190,7 +1173,7 @@ fn render_multi_series_bars(
                 let y_bottom = linear.map(point.y0);
                 let bar_height = (y_bottom - y_top).abs();
 
-                let series_idx = series_names.iter().position(|s| s == &point.series).unwrap_or(0);
+                let series_idx = series_positions.get(point.series.as_str()).copied().unwrap_or(0);
                 let fill = config
                     .colors
                     .get(series_idx)
@@ -1244,7 +1227,7 @@ fn render_multi_series_bars(
         // Build per-category series presence map (unique, insertion-ordered).
         // When color == category, each category has only 1 series; bars should
         // be sized and centered based on that local count, not the global one.
-        let mut category_series: std::collections::HashMap<String, Vec<String>> =
+        let mut category_series: std::collections::HashMap<String, indexmap::IndexSet<String>> =
             std::collections::HashMap::new();
         for i in 0..data.num_rows() {
             let cat = match data.get_string(i, category_field) {
@@ -1255,10 +1238,7 @@ fn render_multi_series_bars(
                 Some(s) => s,
                 None => continue,
             };
-            let present = category_series.entry(cat).or_default();
-            if !present.contains(&series) {
-                present.push(series);
-            }
+            category_series.entry(cat).or_default().insert(series);
         }
 
         if is_horizontal {
@@ -1295,11 +1275,11 @@ fn render_multi_series_bars(
                 let y_inset = (sub_band_height - bar_render_height) / 2.0;
 
                 let local_idx = local_series
-                    .and_then(|v| v.iter().position(|s| s == &series))
+                    .and_then(|v| v.get_index_of(&series))
                     .unwrap_or(0);
                 let y = y_base + local_idx as f64 * sub_band_height + y_inset;
 
-                let series_idx = series_names.iter().position(|s| s == &series).unwrap_or(0);
+                let series_idx = series_positions.get(series.as_str()).copied().unwrap_or(0);
 
                 let bar_left = linear.map(domain_min.max(0.0));
                 let bar_right = linear.map(val);
@@ -1367,11 +1347,11 @@ fn render_multi_series_bars(
                 let x_inset = (sub_band_width - bar_render_width) / 2.0;
 
                 let local_idx = local_series
-                    .and_then(|v| v.iter().position(|s| s == &series))
+                    .and_then(|v| v.get_index_of(&series))
                     .unwrap_or(0);
                 let x = x_base + local_idx as f64 * sub_band_width + x_inset;
 
-                let series_idx = series_names.iter().position(|s| s == &series).unwrap_or(0);
+                let series_idx = series_positions.get(series.as_str()).copied().unwrap_or(0);
 
                 let bar_top = linear.map(val);
                 let bar_bottom = linear.map(domain_min.max(0.0));
@@ -1493,19 +1473,14 @@ fn render_combo(
     let mut deepest_stack = 0.0_f64;
     let left_max = if let (true, Some(color_f)) = (is_stacked, color_field.as_ref()) {
         let color_series = data.unique_values(color_f);
+        let series_rows = first_series_rows(data, &category_field, color_f);
         let mut max_stack = 0.0_f64;
         for f in &left_fields {
             let Some(field_name) = f.field.as_deref() else { continue };
-            for cat in &categories {
+            let value = |&i: &usize| data.get_f64(i, field_name).unwrap_or(0.0);
+            for stack in stacks(&categories, &color_series, &series_rows, value) {
                 let (mut stack_total, mut below_zero) = (0.0_f64, 0.0_f64);
-                for series in &color_series {
-                    let val = (0..data.num_rows())
-                        .find(|&i| {
-                            data.get_string(i, &category_field).as_deref() == Some(cat.as_str())
-                                && data.get_string(i, color_f).as_deref() == Some(series.as_str())
-                        })
-                        .and_then(|i| data.get_f64(i, field_name))
-                        .unwrap_or(0.0);
+                for (_, val) in stack {
                     stack_total += val.max(0.0);
                     // Lines are not stacked: the raw minimum below covers them.
                     if f.mark.as_deref().unwrap_or("bar") == "bar" {
@@ -1741,6 +1716,8 @@ fn render_combo(
     // Pre-compute stacked bar layout if stacking with color field
     let stacked_bar_rendered = if let (true, Some(color_f)) = (is_stacked, color_field.as_ref()) {
         let color_series = data.unique_values(color_f);
+        let color_positions = positions(&color_series);
+        let series_rows = first_series_rows(data, &category_field, color_f);
 
         // For each bar field, render stacked bars by color series
         for field_spec in fields.iter() {
@@ -1756,24 +1733,10 @@ fn render_combo(
                 y_fmt_ref
             };
 
-            // Build values matrix: values[series_idx][category_idx]
-            let mut values_matrix: Vec<Vec<f64>> = Vec::new();
-            for series in &color_series {
-                let mut series_vals = Vec::new();
-                for cat in &categories {
-                    let val = (0..data.num_rows())
-                        .find(|&i| {
-                            data.get_string(i, &category_field).as_deref() == Some(cat.as_str())
-                                && data.get_string(i, color_f).as_deref() == Some(series.as_str())
-                        })
-                        .and_then(|i| data.get_f64(i, field_name))
-                        .unwrap_or(0.0);
-                    series_vals.push(val);
-                }
-                values_matrix.push(series_vals);
-            }
+            let value = |&i: &usize| data.get_f64(i, field_name).unwrap_or(0.0);
+            let present = stacks(&categories, &color_series, &series_rows, value);
 
-            let stacked_points = stack_by_sign(&categories, &color_series, &values_matrix);
+            let stacked_points = stack_by_sign(&categories, &color_series, &present);
             let combo_stack_positions = compute_stack_positions(&stacked_points);
 
             let bar_render_width = bandwidth.min(max_bar_width);
@@ -1786,7 +1749,7 @@ fn render_combo(
                 let y_bottom = scale.map(point.y0);
                 let bar_height = (y_bottom - y_top).abs();
 
-                let series_idx = color_series.iter().position(|s| s == &point.series).unwrap_or(0);
+                let series_idx = color_positions.get(point.series.as_str()).copied().unwrap_or(0);
                 let fill = config.colors.get(series_idx).cloned().unwrap_or_else(|| "#2E7D9A".to_string());
 
                 let sp = combo_stack_positions
@@ -1903,9 +1866,10 @@ fn render_combo(
             _ => {
                 let mut points = Vec::new();
                 let mut point_data = Vec::new();
+                let category_rows = first_rows(data, &category_field);
                 for cat in &categories {
-                    let row_i = match (0..data.num_rows()).find(|&i| data.get_string(i, &category_field).as_deref() == Some(cat.as_str())) {
-                        Some(i) => i, None => continue,
+                    let row_i = match category_rows.get(cat) {
+                        Some(&i) => i, None => continue,
                     };
                     let val = match data.get_f64(row_i, field_name) { Some(v) => v, None => continue };
                     let x = match band.map(cat) { Some(x) => x + bandwidth / 2.0, None => continue };

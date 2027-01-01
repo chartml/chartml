@@ -1,7 +1,12 @@
+use std::collections::HashMap;
+
 /// Maps discrete domain values (categories) to continuous range positions.
 /// Equivalent to D3's `scaleBand()`, used for bar chart x-axes.
 pub struct ScaleBand {
     domain: Vec<String>,
+    /// Each domain value's first position, so mapping a value does not search
+    /// the domain.
+    positions: HashMap<String, usize>,
     range: (f64, f64),
     padding_inner: f64,
     padding_outer: f64,
@@ -13,8 +18,13 @@ impl ScaleBand {
     /// Create a new band scale with the given domain and range.
     /// Default padding: inner=0.1, outer=0.1.
     pub fn new(domain: Vec<String>, range: (f64, f64)) -> Self {
+        let mut positions = HashMap::with_capacity(domain.len());
+        for (index, value) in domain.iter().enumerate() {
+            positions.entry(value.clone()).or_insert(index);
+        }
         let mut scale = Self {
             domain,
+            positions,
             range,
             padding_inner: 0.1,
             padding_outer: 0.1,
@@ -50,7 +60,7 @@ impl ScaleBand {
     /// Map a domain value to its range position (the start of the band).
     /// Returns None if the value is not in the domain.
     pub fn map(&self, value: &str) -> Option<f64> {
-        let index = self.domain.iter().position(|d| d == value)?;
+        let index = *self.positions.get(value)?;
         let start = self.range.0.min(self.range.1);
         Some(start + self.padding_outer * self.step + index as f64 * self.step)
     }
@@ -121,6 +131,13 @@ mod tests {
         assert!(scale.bandwidth() < 300.0);
         // Bandwidth should be less than step
         assert!(scale.bandwidth() <= scale.step());
+    }
+
+    #[test]
+    fn band_scale_repeated_value_maps_to_its_first_band() {
+        let scale = ScaleBand::new(vec!["A".into(), "B".into(), "A".into()], (0.0, 300.0));
+        let first = ScaleBand::new(domain_abc(), (0.0, 300.0));
+        assert_eq!(scale.map("A"), first.map("A"));
     }
 
     #[test]

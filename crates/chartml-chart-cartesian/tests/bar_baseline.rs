@@ -145,12 +145,17 @@ const SERIES: Cases = &[
     ("mixed", &[("N", "x", 80), ("N", "y", -60), ("N", "z", 30), ("S", "x", -40), ("S", "y", -30), ("S", "z", 20)]),
     ("all negative", &[("N", "x", -80), ("N", "y", -60), ("N", "z", -30), ("S", "x", -40), ("S", "y", -30), ("S", "z", -20)]),
     ("all positive", &[("N", "x", 80), ("N", "y", 60), ("N", "z", 30), ("S", "x", 40), ("S", "y", 30), ("S", "z", 20)]),
+    // Pairs with no row: the first, the middle or the last series is absent.
+    ("both signs with gaps", &[("N", "x", 80), ("N", "y", -60), ("S", "y", -30), ("S", "z", 20), ("E", "x", 40), ("E", "z", 10), ("W", "y", -50)]),
 ];
 
 fn check(visualize: &str, data: Cases, stacked: bool, orientations: &[&str]) {
     for (what, values) in data {
         for orientation in orientations {
-            assert_from_zero(&draw(orientation, visualize, &rows(values)), orientation, stacked, what);
+            let drawn = draw(orientation, visualize, &rows(values));
+            let bar_fields = visualize.matches("mark: bar").count().max(1);
+            assert_eq!(drawn.bars.len(), values.len() * bar_fields, "{what}, {orientation}: a bar to every row");
+            assert_from_zero(&drawn, orientation, stacked, what);
         }
     }
 }

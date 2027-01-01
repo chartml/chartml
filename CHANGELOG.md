@@ -24,6 +24,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `unplottable`, `Plotted`, `NO_DATA_TEXT`, `NO_DATA_CLASS`),
   `DataTable::has_value`, `data::apply_declared_columns`, and
   `spec::ColumnType` and `spec::DeclaredColumns`.
+- **`chartml-core`**: `StackLayout::layout_present` stacks only the pairs of
+  category and series given to it.
 
 ### Changed
 
@@ -137,6 +139,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A synchronous render of a source that has to be fetched now says so, and an
   inline source with no `rows` is an error (`InlineProvider` included); write
   `rows: []` for a source with no rows.
+- **`chartml-chart-cartesian`**, **`chartml-core`**: line, area, stacked,
+  grouped and combined charts searched their rows or categories again for every
+  point, so large charts took minutes to draw. Each category is now looked up
+  once, and a line or unstacked area series walks only its own
+  points. This alone changes no drawing.
+- **`chartml-chart-cartesian`**, **`chartml-core`**: a stacked or normalized bar
+  chart built an empty segment for every pair of category and series that had no
+  row. Only pairs with a row are built now. This alone changes no drawing.
 
 ## [6.2.0] - 2026-12-26
 
