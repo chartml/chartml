@@ -21,6 +21,7 @@ use chartml_core::resolver::{
 use chartml_core::{ChartML, RenderOptions, ResultFormat, ResultSpec};
 use chartml_datafusion::DataFusionTransform;
 use serde_json::json;
+use tokio::sync::Semaphore;
 
 /// What the last render received.
 type Captured = Arc<Mutex<Option<DataTable>>>;
@@ -231,7 +232,15 @@ async fn a_dropped_first_caller_leaves_the_persistent_cache_opening() {
     let stored = Arc::new(MemoryBackend::new());
     let opens = Arc::new(AtomicUsize::new(0));
     let page = page();
-    open_slowly(&page, stored.clone(), opens.clone());
+    // The cache stays closed until the test lets it open, so the first render
+    // cannot finish however late the machine runs it.
+    let gate = Arc::new(Semaphore::new(0));
+    let (cache, counted, closed) = (stored.clone(), opens.clone(), gate.clone());
+    page.chartml.resolver().set_persistent_cache_factory(move || async move {
+        counted.fetch_add(1, Ordering::SeqCst);
+        closed.acquire().await.expect("the gate stays").forget();
+        Some(cache as CacheBackendRef)
+    });
 
     // The first render is abandoned while the cache is opening.
     let abandoned = tokio::time::timeout(
@@ -241,6 +250,7 @@ async fn a_dropped_first_caller_leaves_the_persistent_cache_opening() {
     .await;
     assert!(abandoned.is_err(), "the cache was still opening");
 
+    gate.add_permits(1);
     visit(&page, &yaml).await;
     let entry = stored
         .get(chartml_core::resolver::Resolver::key_for(&mcp_sizes(), None))

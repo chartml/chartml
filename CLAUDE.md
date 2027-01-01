@@ -9,6 +9,13 @@ ChartML v3 — Rust/WASM chart rendering engine. Publishes to both npm and crate
 - **VitePress docs** in `docs/` — documentation site at chartml.org
 - **Test specs** in `tests/charts/` — 188 YAML chart specs with golden baselines
 
+## Change Notes
+
+Change notes (CHANGELOG.md) describe only the ChartML syntax and what a chart
+user can observe: chart behaviour and appearance, error messages, CSS classes
+and variables, performance. The code inside is private: do not list it or give
+upgrade instructions for it.
+
 ## Development Server Ports
 
 - **5173** — Kyomi frontend (separate project)
