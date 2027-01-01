@@ -155,6 +155,19 @@ fn register_mem_table(
     Ok(())
 }
 
+/// A source with no rows and no column names leaves every column the transform
+/// reads from it unknown, so a failure says which source that was and how to
+/// name its columns.
+fn name_unknown_columns(error: ChartError, source: Option<&String>) -> ChartError {
+    match source {
+        Some(source) => ChartError::DataError(format!(
+            "{error}. The source `{source}` returned no rows and no column names: \
+             add `columns` to it to name them"
+        )),
+        None => error,
+    }
+}
+
 fn initial_table_name(source_count: usize, first_key: Option<&String>) -> String {
     if source_count == 1 {
         first_key.expect("sources has 1 entry").clone()
@@ -193,7 +206,12 @@ impl TransformMiddleware for DataFusionTransform {
         }
 
         let initial = initial_table_name(sources.len(), sources.keys().next());
-        Self::run_pipeline(&ctx, &initial, spec).await
+        Self::run_pipeline(&ctx, &initial, spec).await.map_err(|error| {
+            let unknown = sources
+                .iter()
+                .find(|(_, table)| table.schema().fields().is_empty());
+            name_unknown_columns(error, unknown.map(|(name, _)| name))
+        })
     }
 
     async fn transform_batches(
@@ -231,7 +249,12 @@ impl TransformMiddleware for DataFusionTransform {
         }
 
         let initial = initial_table_name(sources.len(), sources.keys().next());
-        Self::run_pipeline(&ctx, &initial, spec).await
+        Self::run_pipeline(&ctx, &initial, spec).await.map_err(|error| {
+            let unknown = sources
+                .iter()
+                .find(|(_, (schema, _))| schema.fields().is_empty());
+            name_unknown_columns(error, unknown.map(|(name, _)| name))
+        })
     }
 }
 

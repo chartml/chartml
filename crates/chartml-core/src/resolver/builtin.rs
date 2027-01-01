@@ -35,7 +35,11 @@ impl Default for InlineProvider {
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 impl DataSourceProvider for InlineProvider {
     async fn fetch(&self, request: FetchRequest) -> Result<FetchResult, FetchError> {
-        let rows_value = request.spec.rows.unwrap_or_default();
+        // A source that names no data has failed to load; it is not a result
+        // with no rows, which says `rows: []`.
+        let rows_value = request.spec.rows.ok_or_else(|| {
+            FetchError::DecodeFailed("the data source has no inline `rows`".into())
+        })?;
         let rows: Vec<Row> = rows_value
             .into_iter()
             .map(|value| match value {

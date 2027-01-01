@@ -19,7 +19,7 @@ pub use chart::{
 };
 pub use config::{ConfigSpec, StyleRef};
 pub use params::{ParamDef, ParamsSpec};
-pub use source::{CacheConfig, SourceSpec};
+pub use source::{CacheConfig, ColumnType, DeclaredColumns, SourceSpec};
 pub use style::{FontSpec, FontWeight, FontsSpec, GridSpec, LegendSpec, StyleSpec};
 pub use transform::{
     AggregateSpec, Dimension, DimensionSpec, FilterGroup, FilterRule, ForecastSpec, Measure,

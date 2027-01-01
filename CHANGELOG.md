@@ -7,6 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- A chart with nothing to show draws a plain "No data" at its usual size, under
+  its title, instead of an error or an empty frame. It takes the theme's
+  secondary text colour and has the class `chartml-no-data`. When there is
+  nothing to show and the data's columns are known, a column that `visualize`
+  names and the data does not have is an error, including one that is ignored
+  while there is data (`compareWith`, `marks`). Data with no rows and no known
+  columns cannot be checked.
+- **`data.columns`** on inline, `url` and `mcp` sources and on `type: source`
+  components names a source's columns and their types. An older release refuses
+  it on a data descriptor and ignores it on a source component.
+- **`chartml-core`**: `ChartRenderer::nothing_to_show` (with a default),
+  `ChartML::nothing_to_show`, the `no_data` module (`check_columns`, `element`,
+  `unplottable`, `Plotted`, `NO_DATA_TEXT`, `NO_DATA_CLASS`),
+  `DataTable::has_value`, `data::apply_declared_columns`, and
+  `spec::ColumnType` and `spec::DeclaredColumns`.
+
+### Changed
+
+- **Rust callers of `chartml-core` must change the following**; YAML is read and
+  written as before.
+  - `InlineData` has a new public field, `columns`. Add `..Default::default()`
+    to struct literals.
+  - `SourceSpec` has a new public field, `columns`. Add `columns: None` to
+    struct literals.
+  - `InlineData::result` is now `Option<Box<ResultSpec>>`. Write
+    `result: Some(Box::new(spec))`, and take the value out with
+    `result.map(|boxed| *boxed)`. Read it with `as_deref()`
+    to get `Option<&ResultSpec>`, or `as_deref().cloned()` for an owned copy.
+  - `MarginConfig` has new public fields, `top_padding_given`,
+    `bottom_padding_given` and `labels_above_marks`. Add `..Default::default()`
+    to struct literals.
+
+- A metric card with an empty value shows "No data" instead of "—".
+
 ### Fixed
 
 - **`chartml-chart-cartesian`**: every bar starts at zero. Horizontal bars with
@@ -24,10 +60,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that cannot show one letter is not drawn. An x axis title stays. A pie gives
   up its padding and extra legend rows before it shrinks. Charts that are not
   crowded draw as before. `chartml-core` gains `LegendBlock::fitted`,
-  `margins::X_AXIS_TITLE_ROW` and two `MarginConfig` fields,
-  `top_padding_given` and `bottom_padding_given`; code that builds
-  `MarginConfig` without `..Default::default()` must add them, and
-  `labels_above_marks`, with which data labels keep the padding they sit in.
+  `margins::X_AXIS_TITLE_ROW` and the `MarginConfig` fields
+  `top_padding_given`, `bottom_padding_given` and `labels_above_marks`, with
+  which data labels keep the padding they sit in.
 - **`chartml-chart-cartesian`**: the category names of horizontal bars take at
   most half the width; a longer name is cut with an ellipsis and shown in full
   on hover. Names that fit draw as before.
@@ -51,9 +86,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `layout::labels::format_axis_value`.
 - **`chartml-chart-metric`**: a number too long for its card is drawn smaller,
   down to 14px, instead of being cut off; a card too narrow for that breaks it.
-  A number that fits draws as before. The card is now a CSS size container, and
-  reads `--chartml-metric-value-size` and `--chartml-metric-card-padding` with
-  the previous sizes as defaults: a host that restyled either property with
+  A number that fits draws as before. A card with a value is now a CSS size
+  container, and reads `--chartml-metric-value-size` and
+  `--chartml-metric-card-padding` with the previous sizes as defaults; with
+  `chartml.css` loaded, the label of a card with no value moves with the padding
+  variable too: a host that restyled either property with
   `!important` should set the variable instead.
 - **`chartml-chart-cartesian`**: the first rotated labels of an x axis are no
   longer cut off at the chart's left edge. When they would be, the left margin
@@ -65,6 +102,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   labels are no longer cut to a few letters. Its plot is shorter by that much,
   but never by more than a quarter, unless four letters of each label need
   more: in a short chart the labels are cut to the room that leaves. A chart whose labels were not cut draws as before.
+
+- The built-in aggregate's `=`, `!=` and `in` filters compare numbers by value,
+  so `2.0` in the data equals a written `2`. A chart filtered on a number may
+  now show rows it wrongly left out, or leave out rows it wrongly showed.
+- The built-in aggregate applies a filter on an input column to the rows before
+  aggregating them, as DataFusion does, instead of to the results, where it
+  dropped every row. It also refuses a measure, dimension or filter column that
+  the data does not have, which read as empty or zero. Charts can show
+  different, correct numbers.
+- The built-in aggregate's filters follow SQL: `between`, `notIn`,
+  `startsWith` and `endsWith` apply instead of being ignored, `<`, `>`, `<=`
+  and `>=` order text and dates too, and an empty value passes only `isNull`.
+  A number compared with text is read as text, so `"2"` equals 2, and a date
+  compared with a timestamp is its midnight.
+  As in DataFusion, rules on measures and rules on other columns are two
+  groups, and with the `or` combinator a row must still pass each group.
+- DataFusion divides whole numbers in a measure's expression into decimals, as
+  the built-in engine does, so 1 of 4 is 0.25 and no longer 0; dividing them by
+  0 gives no value instead of failing. Charts can show different, correct
+  numbers.
+- A `variance` aggregation run by DataFusion computes the sample variance
+  instead of failing.
+- The built-in aggregate gives one row for measures with no dimensions over no
+  rows, as SQL does: `count` and `countDistinct` are 0, every other
+  aggregation is empty, and so is a ratio of them. A ratio of counts that a
+  DataFusion aggregate filtered down to no rows is empty too, where it failed.
+- A SQL, aggregate or forecast step whose result has no rows now succeeds and
+  keeps its columns, instead of failing.
+- A synchronous render of a source that has to be fetched now says so, and an
+  inline source with no `rows` is an error (`InlineProvider` included); write
+  `rows: []` for a source with no rows.
 
 ## [6.2.0] - 2026-12-26
 

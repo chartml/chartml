@@ -2,6 +2,7 @@ use chartml_core::plugin::{ChartRenderer, ChartConfig};
 use chartml_core::data::DataTable;
 use chartml_core::element::*;
 use chartml_core::error::ChartError;
+use chartml_core::no_data;
 use chartml_core::scales::{ScaleLinear, ScaleSqrt};
 use chartml_core::spec::{AxisSpec, VisualizeSpec, FieldRef, MarkEncoding};
 use chartml_core::layout::margins::{MarginConfig, calculate_margins};
@@ -354,6 +355,10 @@ impl ChartRenderer for ScatterRenderer {
             class: "chartml-chart chartml-scatter-chart".to_string(),
             children,
         })
+    }
+
+    fn nothing_to_show(&self, data: &DataTable, config: &ChartConfig) -> Option<ChartElement> {
+        no_data::unplottable(data, config, no_data::Plotted::First)
     }
 
     fn default_dimensions(&self, _spec: &VisualizeSpec) -> Option<Dimensions> {

@@ -827,3 +827,39 @@ async fn test_titled_bar_chart_shows_its_title_once() {
     let whole = root.text_content().unwrap_or_default();
     assert_eq!(whole.matches(TITLE).count(), 1, "the title appears once in the component, got: {whole}");
 }
+
+/// A host's `--chartml-metric-card-padding` moves the label of a card with no
+/// value, drawn as SVG, as far as the label of a card with a value, in both
+/// card layouts.
+#[wasm_bindgen_test]
+fn test_metric_padding_variable_moves_the_label_of_both_cards() {
+    let root = fresh_mount_root();
+    let style = web_sys::window().and_then(|w| w.document()).expect("document").create_element("style").expect("style");
+    style.set_text_content(Some(include_str!("../style/chartml.css")));
+    root.append_child(&style).expect("append style");
+    let chartml = build_chartml();
+
+    for (height, moved) in [(200, -16.0), (100, -4.0)] {
+        let label_tops = ["4", "null"].map(|value| {
+            let element = chartml
+                .render_from_yaml(&format!(
+                    "type: chart\nversion: 1\ndata:\n  provider: inline\n  rows: [{{ value: {value} }}]\nvisualize:\n  type: metric\n  value: value\n  label: Revenue\n  style:\n    height: {height}\n"
+                ))
+                .expect("metric renders");
+            let host: web_sys::HtmlElement = fresh_mount_root().into();
+            let size = format!("width: 1000px; height: {height}px");
+            host.set_attribute("style", &size).expect("size the host");
+            // Kept mounted for the rest of the test page.
+            std::mem::forget(leptos::mount::mount_to(host.clone(), move || chartml_leptos::render_element(&element)));
+            let label = find(&host, ".chartml-metric-label").expect("label");
+            let top = || label.get_bounding_client_rect().top() - host.get_bounding_client_rect().top();
+            let default_top = top();
+            host.set_attribute("style", &format!("{size}; --chartml-metric-card-padding: 4px"))
+                .expect("override the padding");
+            top() - default_top
+        });
+        for (card, shift) in ["with a value", "with no value"].iter().zip(label_tops) {
+            assert!((shift - moved).abs() < 0.5, "{height}px card {card}: label moved {shift}, not {moved}");
+        }
+    }
+}

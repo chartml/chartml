@@ -1,7 +1,7 @@
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
-use super::source::CacheConfig;
+use super::source::{CacheConfig, DeclaredColumns};
 use super::style::{FontsSpec, GridSpec, LegendSpec};
 use super::transform::TransformSpec;
 use crate::error::ChartError;
@@ -91,9 +91,14 @@ pub struct InlineData {
     #[serde(default, deserialize_with = "deserialize_present_value", skip_serializing_if = "Option::is_none")]
     pub arguments: Option<serde_json::Value>,
     /// How to read a response payload as a table; allowed with `mcp` or
-    /// `url` only, and required with `mcp`.
+    /// `url` only, and required with `mcp`. Boxed for the same reason as `mcp`.
     #[serde(default, deserialize_with = "deserialize_present_result", skip_serializing_if = "Option::is_none")]
-    pub result: Option<ResultSpec>,
+    pub result: Option<Box<ResultSpec>>,
+    /// The source's columns and their types. They are applied to the rows after
+    /// the source is fetched, so they are no part of its cache identity.
+    /// Boxed for the same reason as `mcp`.
+    #[serde(default, deserialize_with = "deserialize_present_columns", skip_serializing_if = "Option::is_none")]
+    pub columns: Option<Box<DeclaredColumns>>,
 }
 
 /// A missing field is `None`; a present value (including `null`, which then
@@ -115,13 +120,22 @@ where
     serde_json::Value::deserialize(deserializer).map(Some)
 }
 
-fn deserialize_present_result<'de, D>(
+fn deserialize_present_columns<'de, D>(
     deserializer: D,
-) -> Result<Option<ResultSpec>, D::Error>
+) -> Result<Option<Box<DeclaredColumns>>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    ResultSpec::deserialize(deserializer).map(Some)
+    Box::<DeclaredColumns>::deserialize(deserializer).map(Some)
+}
+
+fn deserialize_present_result<'de, D>(
+    deserializer: D,
+) -> Result<Option<Box<ResultSpec>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Box::<ResultSpec>::deserialize(deserializer).map(Some)
 }
 
 impl InlineData {

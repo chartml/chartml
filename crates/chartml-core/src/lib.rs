@@ -9,6 +9,7 @@ pub mod plugin;
 pub mod registry;
 pub mod element;
 pub mod data;
+pub mod no_data;
 pub mod transform;
 pub mod params;
 pub mod theme;
@@ -172,7 +173,8 @@ impl ChartML {
                 spec::Component::Source(source_spec) => {
                     if let Some(ref rows) = source_spec.rows {
                         let json_rows = self.convert_json_rows(rows)?;
-                        sources.push((source_spec.name.clone(), DataTable::from_rows(&json_rows)?));
+                        let data = declared(DataTable::from_rows(&json_rows)?, source_spec.columns.as_ref())?;
+                        sources.push((source_spec.name.clone(), data));
                     }
                 }
                 spec::Component::Params(params_spec) => {
@@ -384,7 +386,7 @@ impl ChartML {
                 if let Component::Source(source_spec) = component {
                     if let Some(ref rows) = source_spec.rows {
                         let json_rows = self.convert_json_rows(rows)?;
-                        let data = DataTable::from_rows(&json_rows)?;
+                        let data = declared(DataTable::from_rows(&json_rows)?, source_spec.columns.as_ref())?;
                         sources.insert(source_spec.name.clone(), data);
                     }
                 }
@@ -642,9 +644,7 @@ impl ChartML {
             )));
         }
         let single = single_source_or_err(chart_sources, transform_spec)?;
-        let rows = single.to_rows();
-        let transformed_rows = transform::apply_transforms(rows, transform_spec)?;
-        DataTable::from_rows(&transformed_rows)
+        transform::apply_transforms_to_table(single, transform_spec)
     }
 
     /// Resolve a single named-map entry: look up `name` in pre-registered
@@ -657,11 +657,11 @@ impl ChartML {
         sources: &HashMap<String, DataTable>,
     ) -> Result<DataTable, ChartError> {
         if let Some(table) = sources.get(name) {
-            return Ok(table.clone());
+            return declared(table.clone(), inline.columns.as_deref());
         }
         if let Some(rows) = &inline.rows {
             let json_rows = self.convert_json_rows(rows)?;
-            return DataTable::from_rows(&json_rows);
+            return declared(DataTable::from_rows(&json_rows)?, inline.columns.as_deref());
         }
         Err(ChartError::DataError(format!(
             "Named data source '{}' is not pre-registered (call `register_source(\"{}\", ...)` before rendering) and the spec did not provide inline `rows`.",
@@ -931,15 +931,13 @@ impl ChartML {
                     &mut cache_hits,
                     &mut cache_misses,
                 );
-                batch_map.insert(
-                    "source".to_string(),
-                    source_batches(outcome.batches, &outcome.result.data),
-                );
+                let (batches, data) = declared_fetch(outcome.batches, outcome.result.data, inline)?;
+                batch_map.insert("source".to_string(), source_batches(batches, &data));
                 if !outcome.result.metadata.is_empty() {
                     per_source.insert("source".to_string(), outcome.result.metadata);
                 }
                 let mut map = IndexMap::new();
-                map.insert("source".to_string(), outcome.result.data);
+                map.insert("source".to_string(), data);
                 map
             }
             DataRef::NamedMap(map) => {
@@ -947,7 +945,7 @@ impl ChartML {
                 let mut to_dispatch: Vec<(String, InlineData)> = Vec::new();
                 for (name, inline) in map {
                     if let Some(table) = sources.remove(name) {
-                        prefetched.insert(name.clone(), table);
+                        prefetched.insert(name.clone(), declared(table, inline.columns.as_deref())?);
                     } else {
                         to_dispatch.push((name.clone(), inline.clone()));
                     }
@@ -979,7 +977,7 @@ impl ChartML {
                 let mut dispatched_by_name: HashMap<String, resolver::ResolveOutcome> =
                     dispatched.into_iter().collect();
                 let mut out: IndexMap<String, DataTable> = IndexMap::new();
-                for name in map.keys() {
+                for (name, inline) in map {
                     if let Some(table) = prefetched.shift_remove(name) {
                         batch_map.insert(name.clone(), source_batches(None, &table));
                         out.insert(name.clone(), table);
@@ -990,14 +988,13 @@ impl ChartML {
                             &mut cache_hits,
                             &mut cache_misses,
                         );
-                        batch_map.insert(
-                            name.clone(),
-                            source_batches(outcome.batches, &outcome.result.data),
-                        );
+                        let (batches, data) =
+                            declared_fetch(outcome.batches, outcome.result.data, inline)?;
+                        batch_map.insert(name.clone(), source_batches(batches, &data));
                         if !outcome.result.metadata.is_empty() {
                             per_source.insert(name.clone(), outcome.result.metadata);
                         }
-                        out.insert(name.clone(), outcome.result.data);
+                        out.insert(name.clone(), data);
                     } else {
                         return Err(ChartError::DataError(format!(
                             "Internal invariant violation: source '{name}' was neither pre-registered nor dispatched"
@@ -1125,11 +1122,9 @@ impl ChartML {
                     }
                 } else {
                     // No middleware — built-in fallback handles aggregate-only on a single table.
-                    single_source_or_err(&sources, transform_spec).and_then(|single_ref| {
-                        let rows = single_ref.to_rows();
-                        let transformed_rows =
-                            transform::apply_transforms(rows, transform_spec)?;
-                        Ok((DataTable::from_rows(&transformed_rows)?, true))
+                    single_source_or_err(&sources, transform_spec).and_then(|single| {
+                        let data = transform::apply_transforms_to_table(single, transform_spec)?;
+                        Ok((data, true))
                     })
                 }
             }
@@ -1296,7 +1291,7 @@ impl ChartML {
                 if let Component::Source(source_spec) = component {
                     if let Some(ref rows) = source_spec.rows {
                         let json_rows = self.convert_json_rows(rows)?;
-                        let data = DataTable::from_rows(&json_rows)?;
+                        let data = declared(DataTable::from_rows(&json_rows)?, source_spec.columns.as_ref())?;
                         sources.insert(source_spec.name.clone(), data);
                     }
                 }
@@ -1341,11 +1336,14 @@ impl ChartML {
                     .transpose()?
                     .unwrap_or_default();
                 let inline_table = DataTable::from_rows(&inline_rows)?;
-                let chosen = if inline_table.is_empty() && !data.is_empty() {
+                // The caller's table stands in for rows the spec does not
+                // have, with no rows of its own too: it names the columns.
+                let chosen = if inline_table.is_empty() && data.num_columns() > 0 {
                     data
                 } else {
                     inline_table
                 };
+                let chosen = declared(chosen, inline.columns.as_deref())?;
                 let mut map = IndexMap::new();
                 map.insert("source".to_string(), chosen);
                 map
@@ -1382,9 +1380,7 @@ impl ChartML {
                 // The sync path only handles a single table — multi-source maps
                 // require a registered TransformMiddleware to join.
                 let single = single_source_or_err(&chart_sources, transform_spec)?;
-                let rows = single.to_rows();
-                let transformed_rows = transform::apply_transforms(rows, transform_spec)?;
-                DataTable::from_rows(&transformed_rows)?
+                transform::apply_transforms_to_table(single, transform_spec)?
             }
         } else {
             single_source_or_err_no_transform(&chart_sources)?
@@ -1416,13 +1412,15 @@ impl ChartML {
         let mut out = IndexMap::new();
         match &chart_spec.data {
             DataRef::Inline(inline) => {
-                let json_rows = inline
-                    .rows
-                    .as_ref()
-                    .map(|r| self.convert_json_rows(r))
-                    .transpose()?
-                    .unwrap_or_default();
-                let table = DataTable::from_rows(&json_rows)?;
+                // Nothing is fetched here, so a source without rows of its own
+                // has failed to load; it is not a result with no rows.
+                let rows = inline.rows.as_ref().ok_or_else(|| {
+                    ChartError::DataError(
+                        "The data source has no inline `rows`; a source that has to be fetched needs the async render".into(),
+                    )
+                })?;
+                let json_rows = self.convert_json_rows(rows)?;
+                let table = declared(DataTable::from_rows(&json_rows)?, inline.columns.as_deref())?;
                 out.insert("source".to_string(), table);
             }
             DataRef::Named(name) => {
@@ -1511,12 +1509,40 @@ impl ChartML {
             title_heading,
         };
 
-        let element = renderer.render(data, &config)?;
+        let element = match renderer.nothing_to_show(data, &config) {
+            Some(empty) => {
+                no_data::check_columns(&config.visualize, data)?;
+                empty
+            }
+            None => renderer.render(data, &config)?,
+        };
         let element = match band {
             Some(band) => band.wrap(element, height),
             None => element,
         };
         Ok((element, width, height))
+    }
+
+    /// Whether a chart of `spec` over `data` has nothing to show, and so is
+    /// drawn as "No data". A host that draws a chart type itself asks this to
+    /// agree with what [`ChartML`] would draw; [`no_data::check_columns`] then
+    /// tells a chart with no data from one that names a column wrongly.
+    pub fn nothing_to_show(&self, spec: &ChartSpec, data: &DataTable) -> Result<bool, ChartError> {
+        let chart_type = &spec.visualize.chart_type;
+        let renderer = self.registry.get_renderer(chart_type)
+            .ok_or_else(|| ChartError::UnknownChartType(chart_type.clone()))?;
+        // The answer depends on the fields and the data, not on size or colour.
+        let config = plugin::ChartConfig {
+            visualize: spec.visualize.clone(),
+            title: spec.title.clone(),
+            width: 800.0,
+            height: 400.0,
+            colors: Vec::new(),
+            theme: self.theme.clone(),
+            table_page: None,
+            title_heading: false,
+        };
+        Ok(renderer.nothing_to_show(data, &config).is_some())
     }
 
     /// Get a reference to the internal registry.
@@ -1533,6 +1559,30 @@ impl ChartML {
 impl Default for ChartML {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// `data` with the columns its source declares, if it declares any.
+fn declared(
+    data: DataTable,
+    columns: Option<&spec::DeclaredColumns>,
+) -> Result<DataTable, ChartError> {
+    match columns {
+        Some(columns) => data::apply_declared_columns(data, columns),
+        None => Ok(data),
+    }
+}
+
+/// A fetched source with its declared columns. The provider's batches do not
+/// have them, so where columns are declared the batches are remade from the table.
+fn declared_fetch(
+    batches: Option<resolver::FetchBatchResult>,
+    data: DataTable,
+    inline: &InlineData,
+) -> Result<(Option<resolver::FetchBatchResult>, DataTable), ChartError> {
+    match &inline.columns {
+        Some(columns) => Ok((None, data::apply_declared_columns(data, columns)?)),
+        None => Ok((batches, data)),
     }
 }
 

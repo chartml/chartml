@@ -372,7 +372,7 @@ data:
 
 **Option 5: Named sources (map)**
 
-A map from names you choose to data descriptors. Each entry takes the keys of a data descriptor (`provider`, `rows`, `url`, `endpoint`, `datasource`, `query`, `mcp`, `tool`, `arguments`, `result`, `cache`) and no others. A transform joins the sources. To load data an entry needs `rows`, a `url`, a `datasource`, an `mcp` call, or a `provider` the host registered. A map is a single source only when it carries a key that identifies one (`rows`, `url`, `provider`, `datasource`, `mcp`); otherwise it is a map of named sources, even when its names happen to be `mcp`, `tool`, `arguments` or `result`.
+A map from names you choose to data descriptors. Each entry takes the keys of a data descriptor (`provider`, `rows`, `url`, `endpoint`, `datasource`, `query`, `mcp`, `tool`, `arguments`, `result`, `cache`, `columns`) and no others. A transform joins the sources. To load data an entry needs `rows`, a `url`, a `datasource`, an `mcp` call, or a `provider` the host registered. A map is a single source only when it carries a key that identifies one (`rows`, `url`, `provider`, `datasource`, `mcp`); otherwise it is a map of named sources, even when its names happen to be `mcp`, `tool`, `arguments` or `result`.
 ```yaml
 data:
   visitors:
@@ -430,6 +430,24 @@ data:
 ```
 
 A host that fetches a payload on its own server uses the same decoder from `chartml-core`: `chartml_core::decode_result(payload, result)` (`payload` is a JSON `serde_json::Value`; for `csv` pass the text as a JSON string).
+
+#### Declared columns
+
+A source whose result has no rows may not be able to say what its columns are, and some tools leave empty fields out of their answer. `columns:` names the columns and their types (`string`, `number` or `boolean`). It works on inline `rows`, `url` (CSV included) and `mcp` sources, on any entry of a named-source map, and on a `type: source` component.
+
+```yaml
+data:
+  mcp: tracker
+  tool: team_totals
+  result: { format: records }
+  columns: { team: string, points: number }
+```
+
+A declared column the rows do not have is added, empty. A column with no value in any row takes the declared type. A column with values keeps the type they give it. The columns are applied after the source is fetched, so two charts that share one cached call do not see each other's. A host that decodes payloads itself applies them with `chartml_core::data::apply_declared_columns(table, columns)`.
+
+#### Charts with nothing to show
+
+A chart with no rows draws "No data" at its usual size, under its title. Bar, line, area, pie, doughnut and combination charts do the same when no row has both a category and a value in a plotted field; a scatter chart when no row has both `x` and `y`; a metric card when its value is empty (it keeps its label; a zero is shown as zero). When there is nothing to show and the data's columns are known, a column that `visualize` names and the data does not have is an error; with no rows and no known columns it cannot be checked. The text takes the theme's secondary text colour and has the class `chartml-no-data`.
 
 #### HTTP response decoding
 

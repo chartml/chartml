@@ -124,6 +124,21 @@ fn url_descriptor_with_http_and_custom_providers() {
 }
 
 #[test]
+fn declared_columns_on_a_descriptor_and_on_a_source() {
+    let columns = "  columns: { month: string, revenue: number, open: boolean }\n";
+    let descriptor = chart(&format!("data:\n  rows: []\n{columns}{BAR}"));
+    assert_valid("descriptor with columns", &descriptor);
+    let source = format!("type: source\nversion: 1\nname: sales\nprovider: inline\nrows: []\n{}", &columns[2..]);
+    assert_valid("source with columns", &source);
+}
+
+#[test]
+fn declared_column_of_an_unknown_type_is_rejected() {
+    let yaml = chart(&format!("data:\n  rows: []\n  columns: {{ revenue: decimal }}\n{BAR}"));
+    assert_rejected("unknown column type", &yaml);
+}
+
+#[test]
 fn descriptor_with_unknown_key_is_rejected() {
     let yaml = chart(&format!("data:\n  provider: inline\n  row:\n    - {{ month: Jan }}\n{BAR}"));
     assert_rejected("descriptor with a misspelled rows key", &yaml);

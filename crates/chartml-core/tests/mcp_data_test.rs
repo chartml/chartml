@@ -64,22 +64,32 @@ fn parses_mcp_and_url_descriptors_with_result_blocks() {
     assert_eq!(mcp.mcp.as_deref(), Some("trakkt"));
     assert_eq!(mcp.tool.as_deref(), Some("list_issues"));
     assert_eq!(mcp.arguments, Some(json!({"team_key": "KYO"})));
-    assert_eq!(mcp.result, Some(records_at("results")));
+    assert_eq!(mcp.result.as_deref(), Some(&records_at("results")));
 
     let columns = parse_inline(&chart_yaml(
         "  mcp: clickhouse\n  tool: run_query\n  result: { format: columns_rows }\n",
     ));
-    assert_eq!(columns.result, Some(columns_rows()));
+    assert_eq!(columns.result.as_deref(), Some(&columns_rows()));
 
     let csv_mcp = parse_inline(&chart_yaml(
         "  mcp: ci\n  tool: report\n  result: { format: csv }\n",
     ));
-    assert_eq!(csv_mcp.result, Some(csv()));
+    assert_eq!(csv_mcp.result.as_deref(), Some(&csv()));
 
     let url = parse_inline(&chart_yaml(
         "  url: https://api.example.com/export\n  result: { format: records, path: items }\n",
     ));
-    assert_eq!(url.result, Some(records_at("items")));
+    assert_eq!(url.result.as_deref(), Some(&records_at("items")));
+}
+
+#[test]
+fn a_chart_with_a_result_block_reads_and_writes_the_same_yaml() {
+    let data = "  mcp: trakkt\n  tool: list_issues\n  result: { format: records, path: results }\n";
+    let written = serde_yaml::to_string(&parse_inline(&chart_yaml(data))).expect("write data");
+    assert_eq!(
+        written,
+        "mcp: trakkt\ntool: list_issues\nresult:\n  format: records\n  path: results\n"
+    );
 }
 
 #[test]
@@ -551,7 +561,7 @@ async fn mcp_block_routes_to_mcp_provider_and_passes_fields() {
     assert_eq!(request.spec.mcp.as_deref(), Some("trakkt"));
     assert_eq!(request.spec.tool.as_deref(), Some("list_issues"));
     assert_eq!(request.spec.arguments, Some(json!({"team_key": "KYO"})));
-    assert_eq!(request.spec.result, Some(records_at("results")));
+    assert_eq!(request.spec.result.as_deref(), Some(&records_at("results")));
 
     let _ = chartml.fetch(MCP_YAML, &opts).await.expect("cached fetch");
     assert_eq!(calls.load(Ordering::SeqCst), 1, "identical source is cached");

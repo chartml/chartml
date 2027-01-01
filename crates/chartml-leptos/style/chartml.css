@@ -26,6 +26,13 @@
 .legend-label { fill: var(--chartml-text-secondary, #6b7280); }
 .data-label:not(.explicit-paint) { fill: var(--chartml-text-secondary, #6b7280); }
 .annotation-label { fill: var(--chartml-text-secondary, #6b7280); }
+.chartml-no-data { fill: var(--chartml-text-secondary, #6b7280); }
+text.chartml-metric-label:not(.explicit-paint) { fill: var(--chartml-text-secondary, #6b7280); }
+/* The label of a metric card with no value is SVG text, positioned for the
+ * default padding; these move it as far as a host's padding moves the label of
+ * a card with a value. */
+text.chartml-metric-label-standard { transform: translateY(calc(var(--chartml-metric-card-padding, 20px) - 20px)); }
+text.chartml-metric-label-compact { transform: translateY(calc(var(--chartml-metric-card-padding, 8px) - 8px)); }
 .chart-title { color: var(--chartml-text-strong, #1f2937); }
 .chartml-line-dot,
 .chartml-area-dot { stroke: var(--chartml-bg, #ffffff); }

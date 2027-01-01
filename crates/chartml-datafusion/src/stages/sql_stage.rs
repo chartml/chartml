@@ -67,18 +67,9 @@ pub async fn execute(
         .await
         .map_err(|e| ChartError::DataError(format!("SQL stage error: {}", e)))?;
 
-    let batches = df
-        .collect()
+    let (schema, batches) = super::collect_with_schema(df)
         .await
         .map_err(|e| ChartError::DataError(format!("SQL stage collect error: {}", e)))?;
-
-    let schema = if let Some(first) = batches.first() {
-        first.schema()
-    } else {
-        return Err(ChartError::DataError(
-            "SQL stage returned no results".to_string(),
-        ));
-    };
 
     let mem_table = datafusion::datasource::MemTable::try_new(schema, vec![batches])
         .map_err(|e| ChartError::DataError(format!("SQL stage MemTable error: {}", e)))?;

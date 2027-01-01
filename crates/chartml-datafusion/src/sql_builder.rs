@@ -46,7 +46,7 @@ fn aggregation_to_sql(agg: &str, column: &str) -> Option<String> {
         "countdistinct" => Some(format!("COUNT(DISTINCT {})", quoted_col)),
         "median" => Some(format!("MEDIAN({})", quoted_col)),
         "stddev" => Some(format!("STDDEV({})", quoted_col)),
-        "variance" => Some(format!("VARIANCE({})", quoted_col)),
+        "variance" => Some(format!("VAR_SAMP({})", quoted_col)),
         _ => {
             // Check for percentile patterns
             if agg_lower.starts_with("percentile") {

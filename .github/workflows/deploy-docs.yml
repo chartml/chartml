@@ -9,9 +9,15 @@ on:
       - '.github/workflows/deploy-docs.yml'
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-docs-${{ github.ref }}
+
 jobs:
   build-and-deploy:
-    runs-on: [self-hosted, linux]
+    runs-on: ubuntu-latest
 
     steps:
       - name: Checkout code
@@ -43,9 +49,22 @@ jobs:
         working-directory: docs
         run: npm run docs:build
 
-      - name: Deploy
-        run: |
-          [ -d docs/docs/.vitepress/dist ] || { echo "Build output missing"; exit 1; }
-          rm -rf /www/chartml.org/*
-          cp -r docs/docs/.vitepress/dist/* /www/chartml.org/
-          echo "Docs deployed to /www/chartml.org"
+      - name: Check built docs for chart errors
+        run: python3 scripts/check-docs-chart-errors.py
+
+      # The key can only publish Workers. Runs started from another branch
+      # stop after this check.
+      - name: Check the deployment
+        working-directory: docs
+        run: npx cf deploy ./docs/.vitepress/dist --dry-run
+        env:
+          CF_SEND_TELEMETRY: 'false'
+
+      - name: Deploy to Cloudflare
+        if: github.ref == 'refs/heads/main'
+        working-directory: docs
+        run: npx cf deploy ./docs/.vitepress/dist
+        env:
+          CF_SEND_TELEMETRY: 'false'
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}

@@ -39,6 +39,7 @@ Thumbs.db
 # VitePress cache and build
 **/.vitepress/cache/
 **/.vitepress/dist/
+.cloudflare/
 
 # Test artifacts
 coverage/
