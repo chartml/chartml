@@ -36,6 +36,7 @@
     "markdown-it": "^14.1.0"
   },
   "devDependencies": {
+    "cf": "1.4.0",
     "vitepress": "^1.6.4"
   }
 }
