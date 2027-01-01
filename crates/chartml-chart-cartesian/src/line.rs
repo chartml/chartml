@@ -1,3 +1,6 @@
+use crate::lookup::{first_rows, in_category_order, positions};
+use std::collections::HashMap;
+
 use chartml_core::data::DataTable;
 use chartml_core::element::{paint_class, ChartElement, ElementData, TextAnchor, TextRole, TextStyle, Transform, ViewBox, emit_dot_halo_if_enabled};
 use chartml_core::error::ChartError;
@@ -48,6 +51,12 @@ pub fn render_line(data: &DataTable, config: &ChartConfig) -> Result<ChartElemen
     };
 
     let color_field = get_color_field(config);
+    // A line per colour is looked up in its own series' rows.
+    let category_rows = if is_multi_field || color_field.is_none() {
+        first_rows(data, &category_field)
+    } else {
+        HashMap::new()
+    };
 
     // Step 1: Compute label strategy for margin estimation
     let estimated_width = config.width - 80.0;
@@ -130,7 +139,7 @@ pub fn render_line(data: &DataTable, config: &ChartConfig) -> Result<ChartElemen
             .filter(|(_, f)| f.mark.as_deref() != Some("range"))
             .filter(|(_, f)| {
                 let field = f.field.as_deref().unwrap_or("");
-                categories.iter().any(|cat| category_value(data, &category_field, cat, field).is_some())
+                categories.iter().any(|cat| category_value(data, &category_rows, cat, field).is_some())
             })
             .map(|(field_idx, f)| {
                 let label = f.label.clone().unwrap_or_else(|| f.field.clone().unwrap_or_default());
@@ -334,8 +343,8 @@ pub fn render_line(data: &DataTable, config: &ChartConfig) -> Result<ChartElemen
                     let mut area_points: Vec<(f64, f64, f64)> = Vec::new(); // (x, y_upper, y_lower)
 
                     for cat in &categories {
-                        let row_i = match (0..data.num_rows()).find(|&i| data.get_string(i, &category_field).as_deref() == Some(cat.as_str())) {
-                            Some(i) => i,
+                        let row_i = match category_rows.get(cat) {
+                            Some(&i) => i,
                             None => continue,
                         };
                         // Skip rows where bounds are null (historical data)
@@ -409,7 +418,7 @@ pub fn render_line(data: &DataTable, config: &ChartConfig) -> Result<ChartElemen
             for cat in &categories {
                 // Find the row for this category
                 // The value the legend counted this field's entry by.
-                let val = match category_value(data, &category_field, cat, field_name) {
+                let val = match category_value(data, &category_rows, cat, field_name) {
                     Some(v) => v,
                     None => continue,
                 };
@@ -487,6 +496,7 @@ pub fn render_line(data: &DataTable, config: &ChartConfig) -> Result<ChartElemen
         let series_names = data.unique_values(color_f);
         let groups = data.group_by(color_f);
 
+        let category_positions = positions(&categories);
         for (series_idx, series_name) in series_names.iter().enumerate() {
             let series_data = match groups.get(series_name) {
                 Some(d) => d,
@@ -495,14 +505,9 @@ pub fn render_line(data: &DataTable, config: &ChartConfig) -> Result<ChartElemen
 
             let mut points: Vec<(f64, f64)> = Vec::new();
             let mut point_data: Vec<(String, f64)> = Vec::new();
+            let series_rows = first_rows(series_data, &category_field);
 
-            for cat in &categories {
-                let row_i = match (0..series_data.num_rows()).find(|&i| {
-                    series_data.get_string(i, &category_field).as_deref() == Some(cat.as_str())
-                }) {
-                    Some(i) => i,
-                    None => continue,
-                };
+            for (cat, row_i) in in_category_order(&series_rows, &category_positions) {
                 let val = match series_data.get_f64(row_i, &value_field) {
                     Some(v) => v,
                     None => continue,
@@ -513,7 +518,7 @@ pub fn render_line(data: &DataTable, config: &ChartConfig) -> Result<ChartElemen
                 };
                 let y = linear.map(val);
                 points.push((x, y));
-                point_data.push((cat.clone(), val));
+                point_data.push((cat.to_string(), val));
             }
 
             if points.is_empty() {
@@ -574,10 +579,8 @@ pub fn render_line(data: &DataTable, config: &ChartConfig) -> Result<ChartElemen
         let mut point_data: Vec<(String, f64)> = Vec::new();
 
         for cat in &categories {
-            let row_i = match (0..data.num_rows()).find(|&i| {
-                data.get_string(i, &category_field).as_deref() == Some(cat.as_str())
-            }) {
-                Some(i) => i,
+            let row_i = match category_rows.get(cat) {
+                Some(&i) => i,
                 None => continue,
             };
             let val = match data.get_f64(row_i, &value_field) {
@@ -662,10 +665,13 @@ pub fn render_line(data: &DataTable, config: &ChartConfig) -> Result<ChartElemen
 /// A field's value for `cat`: from the first row of that category, as a
 /// multi-field line plots it. `None` when the category has no row or the
 /// value is missing.
-fn category_value(data: &DataTable, category_field: &str, cat: &str, field: &str) -> Option<f64> {
-    (0..data.num_rows())
-        .find(|&i| data.get_string(i, category_field).as_deref() == Some(cat))
-        .and_then(|i| data.get_f64(i, field))
+fn category_value(
+    data: &DataTable,
+    category_rows: &HashMap<String, usize>,
+    cat: &str,
+    field: &str,
+) -> Option<f64> {
+    category_rows.get(cat).and_then(|&i| data.get_f64(i, field))
 }
 
 /// A multi-field line's colour: its own `color`, else the palette colour at

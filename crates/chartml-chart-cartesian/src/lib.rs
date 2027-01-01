@@ -7,6 +7,7 @@ use chartml_core::spec::VisualizeSpec;
 mod bar;
 mod line;
 mod area;
+mod lookup;
 pub(crate) mod helpers;
 
 pub use bar::{bar_animation_origin, render_bar};

@@ -1,3 +1,4 @@
+use crate::lookup::{first_rows, first_values, in_category_order, positions};
 use chartml_core::data::DataTable;
 use chartml_core::element::{ChartElement, ElementData, Transform, ViewBox};
 use chartml_core::error::ChartError;
@@ -135,23 +136,13 @@ pub fn render_area(data: &DataTable, config: &ChartConfig) -> Result<ChartElemen
             // Build values matrix for stacking
             let mut values_matrix: Vec<Vec<f64>> = Vec::new();
             for series in &series_names {
-                let series_data = groups.get(series);
+                let series_values = groups
+                    .get(series)
+                    .map(|sd| first_values(sd, &category_field, &value_field))
+                    .unwrap_or_default();
                 let mut series_vals = Vec::new();
                 for cat in &categories {
-                    let val = series_data
-                        .map(|sd| {
-                            (0..sd.num_rows())
-                                .find_map(|i| {
-                                    if sd.get_string(i, &category_field).as_deref() == Some(cat.as_str()) {
-                                        sd.get_f64(i, &value_field)
-                                    } else {
-                                        None
-                                    }
-                                })
-                                .unwrap_or(0.0)
-                        })
-                        .unwrap_or(0.0);
-                    series_vals.push(val);
+                    series_vals.push(series_values.get(cat).copied().unwrap_or(0.0));
                 }
                 values_matrix.push(series_vals);
             }
@@ -162,6 +153,10 @@ pub fn render_area(data: &DataTable, config: &ChartConfig) -> Result<ChartElemen
                 StackLayout::new()
             };
             let stacked_points = stack.layout(&categories, &series_names, &values_matrix);
+            let points_by_place: std::collections::HashMap<(&str, &str), _> = stacked_points
+                .iter()
+                .map(|p| ((p.key.as_str(), p.series.as_str()), p))
+                .collect();
 
             // For normalized mode, the stack values are 0-1; Y-axis domain is 0-1
             // with ".0%" format (NumberFormatter multiplies by 100 and appends %).
@@ -188,10 +183,8 @@ pub fn render_area(data: &DataTable, config: &ChartConfig) -> Result<ChartElemen
                 let mut dot_data: Vec<(String, f64, f64)> = Vec::new(); // (category, y1_value, y1_pixel)
 
                 for cat in &categories {
-                    let point = match stacked_points.iter().find(|p| {
-                        p.key == *cat && p.series == *series_name
-                    }) {
-                        Some(p) => p,
+                    let point = match points_by_place.get(&(cat.as_str(), series_name.as_str())) {
+                        Some(&p) => p,
                         None => continue,
                     };
                     let x = match band.map(cat) {
@@ -326,6 +319,7 @@ pub fn render_area(data: &DataTable, config: &ChartConfig) -> Result<ChartElemen
             y_domain_max = value_max;
             let baseline = linear.map(0.0);
 
+            let category_positions = positions(&categories);
             for (series_idx, series_name) in series_names.iter().enumerate() {
                 let series_data = match groups.get(series_name) {
                     Some(d) => d,
@@ -334,14 +328,9 @@ pub fn render_area(data: &DataTable, config: &ChartConfig) -> Result<ChartElemen
 
                 let mut points: Vec<(f64, f64, f64)> = Vec::new();
                 let mut dot_data: Vec<(String, f64)> = Vec::new();
+                let series_rows = first_rows(series_data, &category_field);
 
-                for cat in &categories {
-                    let row_i = match (0..series_data.num_rows()).find(|&i| {
-                        series_data.get_string(i, &category_field).as_deref() == Some(cat.as_str())
-                    }) {
-                        Some(i) => i,
-                        None => continue,
-                    };
+                for (cat, row_i) in in_category_order(&series_rows, &category_positions) {
                     let val = match series_data.get_f64(row_i, &value_field) {
                         Some(v) => v,
                         None => continue,
@@ -352,7 +341,7 @@ pub fn render_area(data: &DataTable, config: &ChartConfig) -> Result<ChartElemen
                     };
                     let y = linear.map(val);
                     points.push((x, baseline, y));
-                    dot_data.push((cat.clone(), val));
+                    dot_data.push((cat.to_string(), val));
                 }
 
                 if points.is_empty() {
@@ -478,11 +467,10 @@ pub fn render_area(data: &DataTable, config: &ChartConfig) -> Result<ChartElemen
 
         let mut points: Vec<(f64, f64, f64)> = Vec::new();
 
+        let category_rows = first_rows(data, &category_field);
         for cat in &categories {
-            let row_i = match (0..data.num_rows()).find(|&i| {
-                data.get_string(i, &category_field).as_deref() == Some(cat.as_str())
-            }) {
-                Some(i) => i,
+            let row_i = match category_rows.get(cat) {
+                Some(&i) => i,
                 None => continue,
             };
             let val = match data.get_f64(row_i, &value_field) {

@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`chartml-core`**: `StackLayout::layout_present` stacks only the pairs of
+  category and series given to it.
+
+### Fixed
+
+- **`chartml-chart-cartesian`**, **`chartml-core`**: line, area, stacked,
+  grouped and combined charts searched their rows or categories again for every
+  point, so large charts took minutes to draw. Each category is now looked up
+  once, and a line or unstacked area series walks only its own
+  points. Drawings are unchanged.
+- **`chartml-chart-cartesian`**, **`chartml-core`**: a stacked or normalized bar
+  chart built an empty segment for every pair of category and series that had no
+  row. Only pairs with a row are built now. Drawings look the same.
+
 ## [6.2.0] - 2026-12-26
 
 ### Added
