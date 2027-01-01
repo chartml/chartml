@@ -1,3 +1,4 @@
+use crate::format::{format_value, NumberFormatter};
 use crate::theme::{TextTransform, Theme};
 
 /// Text-shaping parameters that influence the rendered width of a label.
@@ -389,6 +390,77 @@ pub fn approximate_text_width_at(text: &str, font_size_px: f64) -> f64 {
     approximate_text_width(text) * (font_size_px / 12.0)
 }
 
+/// How many value ticks to step over so that no two of the numbers left under
+/// a level axis touch: 1 keeps every tick. Counting starts at the first tick,
+/// which is always drawn.
+pub fn value_tick_stride(labelled: &[(f64, String)], metrics: &TextMetrics) -> usize {
+    let spans: Vec<(f64, f64)> = labelled.iter().map(|(x, label)| (*x, measure_text(label, metrics) / 2.0)).collect();
+    (1..=spans.len())
+        .find(|&stride| {
+            let kept = spans.iter().step_by(stride);
+            kept.clone().zip(kept.skip(1)).all(|(a, b)| (b.0 - a.0).abs() > a.1 + b.1)
+        })
+        .unwrap_or(1)
+}
+
+/// Format a value-axis tick with the author's format, abbreviating large values.
+///
+/// When `tick_step` is \>= 1_000_000_000 uses "B" suffix, \>= 1_000_000 uses "M",
+/// \>= 1_000 uses "K". The value is divided by the magnitude before formatting
+/// with the given format string, and the suffix is appended after the formatted
+/// number. Trailing ".0" or unnecessary decimals are cleaned up so that e.g.
+/// "$1.0B" becomes "$1B".
+///
+/// This is only applied when an explicit format string is provided AND the tick
+/// step indicates large magnitude. For tick labels without an explicit format,
+/// each renderer keeps its own default.
+pub fn format_axis_value(value: f64, tick_step: f64, fmt: &str) -> String {
+    // A format with its own SI prefix takes the raw value. The axis keeps its
+    // capital K and its B for billions.
+    if NumberFormatter::new(fmt).writes_si_prefix() {
+        return format_value(value, Some(fmt)).replace('k', "K").replace('G', "B");
+    }
+
+    let (divisor, suffix) = if tick_step >= 1_000_000_000.0 {
+        (1_000_000_000.0, "B")
+    } else if tick_step >= 1_000_000.0 {
+        (1_000_000.0, "M")
+    } else if tick_step >= 1_000.0 {
+        (1_000.0, "K")
+    } else {
+        // No abbreviation needed — use standard format_value
+        return format_value(value, Some(fmt));
+    };
+
+    let scaled = value / divisor;
+
+    // Build a modified format string: strip comma grouping since abbreviated
+    // values are small (e.g. 1, 2, 3) and commas are meaningless.
+    let fmt_no_comma = fmt.replace(',', "");
+    let formatted = NumberFormatter::new(&fmt_no_comma).format(scaled);
+
+    // Clean up unnecessary trailing decimals: "$1.0" -> "$1", "$2.00" -> "$2"
+    // but preserve meaningful decimals like "$1.5" or "$3.52".
+    let cleaned = strip_trailing_zero_decimals(&formatted);
+
+    format!("{}{}", cleaned, suffix)
+}
+
+/// Strip trailing ".0", ".00", etc. from a formatted number string.
+/// Handles currency prefixes/signs: finds the decimal point in the numeric
+/// portion and removes it if all digits after it are zeros.
+fn strip_trailing_zero_decimals(s: &str) -> String {
+    // Find the position of the decimal point
+    if let Some(dot_pos) = s.rfind('.') {
+        // Check if everything after the dot is zeros
+        let after_dot = &s[dot_pos + 1..];
+        if !after_dot.is_empty() && after_dot.chars().all(|c| c == '0') {
+            return s[..dot_pos].to_string();
+        }
+    }
+    s.to_string()
+}
+
 /// Format a numeric tick value with SI suffixes for large magnitudes.
 /// Returns compact labels like "1.5M", "200K", "3B" based on the tick step.
 pub fn format_tick_value_si(value: f64, tick_step: f64) -> String {
@@ -419,7 +491,19 @@ pub fn format_tick_value_si(value: f64, tick_step: f64) -> String {
 #[cfg(test)]
 mod si_tests {
     #![allow(clippy::unwrap_used)]
-    use super::format_tick_value_si;
+    use super::{format_axis_value, format_tick_value_si};
+
+    #[test]
+    fn an_si_format_keeps_the_axis_suffixes() {
+        for (value, step, wanted) in [
+            (500_000.0, 500_000.0, "500K"),
+            (999_999.0, 500_000.0, "1M"),
+            (1_500_000_000.0, 500_000_000.0, "1.5B"),
+            (2_000_000_000_000.0, 1_000_000_000_000.0, "2T"),
+        ] {
+            assert_eq!(format_axis_value(value, step, ".3~s"), wanted);
+        }
+    }
 
     #[test]
     fn si_millions() {

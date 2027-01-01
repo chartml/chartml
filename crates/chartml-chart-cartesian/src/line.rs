@@ -154,6 +154,10 @@ pub fn render_line(data: &DataTable, config: &ChartConfig) -> Result<ChartElemen
         axis_label_metrics: TextMetrics::from_theme_axis_label(&config.theme),
         ..Default::default()
     };
+    // Colour series draw no data labels.
+    margin_config.labels_above_marks = (is_multi_field || color_field.is_none()) && multi_fields.iter().filter_map(|f| f.data_labels.as_ref())
+        .chain(crate::helpers::get_data_labels_config(config))
+        .any(|dl| dl.show == Some(true));
     let plot_estimate = calculate_margins(&margin_config).inner_width(config.width);
     let legend = LegendBlock::fitted(
         config,
@@ -165,14 +169,11 @@ pub fn render_line(data: &DataTable, config: &ChartConfig) -> Result<ChartElemen
     )?;
     let legend_reserve = legend.as_ref().map(|l| l.reserve()).unwrap_or_default();
     let mut margins = calculate_margins(&margin_config);
-    let margin_bottom = margins.bottom - margin_config.bottom_legend_extent();
     let label_width = make_room_for_rotated_labels(&mut margins, &RotatedLabels {
         chart_width: config.width,
         categories: &categories,
         labels: &formatted_for_strategy,
-        margin_bottom,
-        has_axis_title: has_x_axis_label,
-        max_left_margin: margin_config.max_left_margin,
+        margin_config: &margin_config,
         theme: &config.theme,
     });
 

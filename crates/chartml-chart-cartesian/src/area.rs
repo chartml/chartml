@@ -97,14 +97,11 @@ pub fn render_area(data: &DataTable, config: &ChartConfig) -> Result<ChartElemen
         shortest_names_margin(&formatted_for_strategy, plot_estimate, has_x_axis_label, &config.theme),
     )?;
     let mut margins = calculate_margins(&margin_config);
-    let margin_bottom = margins.bottom - margin_config.bottom_legend_extent();
     let label_width = make_room_for_rotated_labels(&mut margins, &RotatedLabels {
         chart_width: config.width,
         categories: &categories,
         labels: &formatted_for_strategy,
-        margin_bottom,
-        has_axis_title: has_x_axis_label,
-        max_left_margin: margin_config.max_left_margin,
+        margin_config: &margin_config,
         theme: &config.theme,
     });
 

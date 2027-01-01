@@ -82,7 +82,7 @@ const LEAST_BELOW_AXIS: f64 = 20.0;
 /// plot when laid out in full (0.0 at a side).
 ///
 /// Where those would take more than half, they give up room in this order: the
-/// padding above the plot; the legend's rows, down to one; the room for
+/// padding above the plot (kept when data labels sit in it); the legend's rows, down to one; the room for
 /// rotated x labels, which cuts them, down to `shortest_names` (the bottom
 /// margin their shortest readable form needs), taking with it any padding below
 /// the axis they do not need; the last legend row; then the rest of the labels'
@@ -101,7 +101,8 @@ fn keep_half_for_marks(
     without_names.x_label_strategy_margin = 0.0;
     let fixed = calculate_margins(&without_names);
     let mut spare = chart_height / 2.0 - fixed.top - fixed.bottom;
-    margins.top_padding_given = (full_names + legend_extent - spare).clamp(0.0, TOP_PADDING_GIVES);
+    let top_gives = if margins.labels_above_marks { 0.0 } else { TOP_PADDING_GIVES };
+    margins.top_padding_given = (full_names + legend_extent - spare).clamp(0.0, top_gives);
     spare += margins.top_padding_given;
     let title_row = if margins.has_x_axis_label { X_AXIS_TITLE_ROW } else { 0.0 };
     let padding_below = (fixed.bottom - title_row - LEAST_BELOW_AXIS).max(0.0);

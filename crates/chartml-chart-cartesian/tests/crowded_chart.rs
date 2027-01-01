@@ -3,6 +3,8 @@
 
 use chartml_chart_cartesian::CartesianRenderer;
 use chartml_core::element::ChartElement;
+use chartml_core::layout::labels::{measure_text, TextMetrics};
+use chartml_core::theme::Theme;
 use chartml_core::ChartML;
 
 const CATEGORIES: [&str; 6] = [
@@ -243,4 +245,103 @@ fn a_combined_chart_gives_its_names_four_whole_letters() {
         })
         .collect();
     assert!(!names.is_empty() && names.iter().all(|name| name.chars().count() > 4), "{names:?}");
+}
+
+/// Where the upright axis line starts, counting the groups that move it.
+fn plot_top(element: &ChartElement, moved: f64) -> Option<f64> {
+    match element {
+        ChartElement::Line { x1, x2, y1, y2, class, .. } if class == "axis-line" && x1 == x2 => Some(moved + y1.min(*y2)),
+        ChartElement::Svg { children, .. } => children.iter().filter_map(|c| plot_top(c, moved)).reduce(f64::min),
+        ChartElement::Group { children, transform, .. } => {
+            let down = match transform {
+                Some(chartml_core::element::Transform::Translate(_, y)) => *y,
+                _ => 0.0,
+            };
+            children.iter().filter_map(|c| plot_top(c, moved + down)).reduce(f64::min)
+        }
+        _ => None,
+    }
+}
+
+/// Data labels sit above the marks, in the top padding, so a crowded chart
+/// with them keeps it: the label of the highest value stays inside the chart.
+#[test]
+fn a_crowded_chart_keeps_its_top_data_label_inside() {
+    // One series with long names is crowded by its names alone; colour series
+    // of bars and lines draw no data labels.
+    let one_series = |kind: &str| {
+        let rows: String = CATEGORIES.iter().map(|name| format!("    - {{name: \"{name}\", a: 40}}\n")).collect();
+        format!("type: chart\nversion: 1\ndata:\n  provider: inline\n  rows:\n{rows}visualize:\n  type: {kind}\n  columns: name\n  rows: {{field: a, dataLabels: {{show: true}}}}\n  style:\n    height: 190\n")
+    };
+    for kind in ["bar", "line", "combo"] {
+        let yaml = match kind {
+            "combo" => spec(kind, 260.0)
+                .replace("mark: bar}", "mark: bar, dataLabels: {show: true}}")
+                .replace("mark: line}", "mark: line, dataLabels: {show: true}}"),
+            kind => one_series(kind),
+        };
+        let drawn = draw(&yaml, 453.0);
+        let top = plot_top(&drawn, 0.0).expect("the plot has an upright axis");
+        assert!(top >= 20.0 - 1e-6, "{kind}: the plot starts at {top}");
+    }
+}
+
+/// The numbers under a horizontal bar chart's value axis, left to right, each
+/// with where it is centred.
+fn value_labels(element: &ChartElement) -> Vec<(f64, String)> {
+    let mut all = Vec::new();
+    walk(element, &mut all);
+    all.iter()
+        .filter_map(|e| match e {
+            ChartElement::Text { x, content, class, .. } if class.contains("tick-value") => Some((*x, content.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn value_ticks(element: &ChartElement) -> usize {
+    let mut all = Vec::new();
+    walk(element, &mut all);
+    all.iter().filter(|e| matches!(e, ChartElement::Line { x1, x2, class, .. } if class == "tick" && x1 == x2)).count()
+}
+
+fn horizontal(values: [i64; 3], format: Option<&str>) -> String {
+    // Long enough to take half the width, as far as names may.
+    let rows: String = ["North American enterprise accounts", "Southern European resellers", "Western education customers"]
+        .iter()
+        .zip(values)
+        .map(|(name, value)| format!("    - {{name: {name}, a: {value}}}\n"))
+        .collect();
+    let axes = format.map_or_else(String::new, |f| format!("  axes:\n    left:\n      format: \"{f}\"\n"));
+    format!("type: chart\nversion: 1\ndata:\n  provider: inline\n  rows:\n{rows}visualize:\n  type: bar\n  orientation: horizontal\n  columns: name\n  rows: a\n{axes}  style:\n    height: 300\n")
+}
+
+fn assert_apart(labels: &[(f64, String)], case: &str) {
+    let metrics = TextMetrics::from_theme_tick_value(&Theme::default());
+    for pair in labels.windows(2) {
+        let room = pair[1].0 - pair[0].0;
+        let needed = (measure_text(&pair[0].1, &metrics) + measure_text(&pair[1].1, &metrics)) / 2.0;
+        assert!(room > needed, "{case}: {} and {} are {room} apart and need {needed}", pair[0].1, pair[1].1);
+    }
+}
+
+#[test]
+fn the_numbers_under_horizontal_bars_never_touch() {
+    let millions = [1_500_000, 900_000, 400_000];
+    let both_signs = [1_500_000, -1_200_000, 400_000];
+    let cases = [
+        ("340px", millions, None, 340.0),
+        ("a very narrow tile", millions, None, 160.0),
+        ("a negative range", both_signs, None, 340.0),
+        ("a formatted axis", millions, Some("$,.2f"), 220.0),
+    ];
+    for (case, values, format, width) in cases {
+        let narrow = draw(&horizontal(values, format), width);
+        let wide = value_labels(&draw(&horizontal(values, format), 1200.0));
+        let labels = value_labels(&narrow);
+        assert_apart(&labels, case);
+        assert_eq!(value_ticks(&narrow), labels.len(), "{case}: a tick mark without its number");
+        assert_eq!(labels.first().map(|l| &l.1), wide.first().map(|l| &l.1), "{case}: the first tick");
+        assert!(labels.len() < wide.len(), "{case}: {labels:?}");
+    }
 }

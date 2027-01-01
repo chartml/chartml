@@ -86,7 +86,7 @@ impl ChartRenderer for PieRenderer {
                 LegendPosition::None => (0.0, 0.0, width, height),
             },
         };
-        // The pie keeps at least half the chart's height: in a short chart the
+        // The pie keeps at least half the chart's height: in a short or narrow chart the
         // space around it gives way, to as little as 4px between it and the
         // legend.
         let radius = (area_w.min(area_h) / 2.0) - 40.0;

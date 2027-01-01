@@ -284,20 +284,20 @@ impl ChartRenderer for MetricRenderer {
                 ("color".to_string(), format!("var(--chartml-text, {})", config.theme.text)),
                 ("grid-row".to_string(), "value".to_string()),
                 ("grid-column".to_string(), "1".to_string()),
-                // Same fit-content exposure as the label — and the value has no
-                // `overflow: hidden` to fall back on.
-                ("max-width".to_string(), "100%".to_string()),
+                // As wide as the number, out into half the padding on each
+                // side, which is as far as the size above lets it reach.
+                ("width".to_string(), "max-content".to_string()),
+                ("max-width".to_string(), format!("calc(100% + {})", layout.padding())),
+                ("justify-self".to_string(), "center".to_string()),
                 ("align-self".to_string(), "center".to_string()),
                 ("text-align".to_string(), "center".to_string()),
+                // A card too narrow for the value even at its smallest breaks
+                // it rather than cutting it. A card in a grid is narrower than
+                // `config.width`, so this cannot be decided here.
+                ("overflow-wrap".to_string(), "anywhere".to_string()),
             ]);
         if let Some(line_px) = layout.value_line_px {
             value_style.insert("line-height".to_string(), format!("{line_px}px"));
-        }
-        // A card too narrow for the value even at its smallest breaks it
-        // rather than cutting it.
-        let narrowest = config.width - f64::from(layout.padding_px);
-        if em * f64::from(SMALLEST_VALUE_PX) > narrowest {
-            value_style.insert("overflow-wrap".to_string(), "anywhere".to_string());
         }
         card_children.push(ChartElement::Span {
             class: "chartml-metric-value".to_string(),
@@ -1100,11 +1100,16 @@ mod tests {
                         column, "1",
                         "{case}: {class} must sit in the single explicit column",
                     );
-                    assert_eq!(
-                        style.get("max-width").map(String::as_str),
-                        Some("100%"),
-                        "{case}: {class} must cap its width at the column or unbreakable \
-                         content will bleed outside the card",
+                    // The value may also use half the card's padding on each side.
+                    let cap = if class == "chartml-metric-value" {
+                        "calc(100% + var(--chartml-metric-card-padding, "
+                    } else {
+                        "100%"
+                    };
+                    assert!(
+                        style.get("max-width").is_some_and(|width| width.starts_with(cap)),
+                        "{case}: {class} must cap its width inside the card or unbreakable \
+                         content will bleed outside it",
                     );
                     cells.push((row, column));
                 }
@@ -1275,7 +1280,10 @@ mod tests {
         let size = &value["font-size"];
         assert!(size.starts_with("max(14px, clamp(min(var(--chartml-metric-value-size, 36px), calc(100cqi / "), "{size}");
         assert!(size.contains("var(--chartml-metric-card-padding, 20px)"), "{size}");
-        assert!(!value.contains_key("overflow-wrap"));
+        assert_eq!(value["overflow-wrap"], "anywhere");
+        // Only past the width the size allows: half the padding on each side.
+        assert_eq!(value["width"], "max-content");
+        assert_eq!(value["max-width"], "calc(100% + var(--chartml-metric-card-padding, 20px))");
     }
 
     #[test]
@@ -1283,11 +1291,5 @@ mod tests {
         assert_eq!(longest_word_em("42"), f64::from(65 + 61) * 1.05 / 100.0);
         assert_eq!(longest_word_em("1 000"), longest_word_em("000"));
         assert_eq!(longest_word_em("値段"), 2.1);
-    }
-
-    #[test]
-    fn only_a_card_too_narrow_at_the_smallest_size_breaks_the_value() {
-        let narrow = render_metric_card("Revenue", false, 30.0, 150.0).1;
-        assert_eq!(span_style(&narrow, "chartml-metric-value")["overflow-wrap"], "anywhere");
     }
 }

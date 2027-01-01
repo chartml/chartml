@@ -45,6 +45,9 @@ pub struct MarginConfig {
     pub legend_top_height: f64,
     /// Top padding a crowded chart gives up to its marks and names.
     pub top_padding_given: f64,
+    /// Data labels are drawn above the marks, in the top padding: a crowded
+    /// chart then keeps it.
+    pub labels_above_marks: bool,
     /// Padding below the x axis a crowded chart gives up to its marks.
     pub bottom_padding_given: f64,
     /// Width of a legend at the left (0.0 when none). The y axis starts to
@@ -90,6 +93,7 @@ impl Default for MarginConfig {
             legend_top_height: 0.0,
             top_padding_given: 0.0,
             bottom_padding_given: 0.0,
+            labels_above_marks: false,
             legend_left_width: 0.0,
             legend_right_width: 0.0,
             y_tick_labels: Vec::new(),

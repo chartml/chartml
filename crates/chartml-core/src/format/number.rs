@@ -283,6 +283,12 @@ impl NumberFormatter {
         }
     }
 
+    /// Whether this format writes its own SI prefix (type `s`), so a caller
+    /// must not scale the value or add a magnitude suffix of its own.
+    pub fn writes_si_prefix(&self) -> bool {
+        self.spec.format_type == FormatType::SiPrefix
+    }
+
     pub fn format(&self, value: f64) -> String {
         let spec = &self.spec;
         let is_negative = value < 0.0;
@@ -361,8 +367,14 @@ impl NumberFormatter {
                 (format!("{:.prec$}", pct_value, prec = p), "%".to_string())
             }
             FormatType::SiPrefix => {
-                let (scaled, suffix) = si_prefix(abs_value);
                 let p = precision.unwrap_or(6);
+                // Round before choosing the prefix, so that 999,999 to three
+                // digits is "1.00M" and not "1000k".
+                let rounded = match precision {
+                    Some(digits) => format!("{:.*e}", digits.saturating_sub(1), abs_value).parse().unwrap_or(abs_value),
+                    None => abs_value,
+                };
+                let (scaled, suffix) = si_prefix(rounded);
                 // SI prefix with precision means significant digits
                 if spec.precision.is_some() {
                     let formatted = format_significant(scaled, p);
